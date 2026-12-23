@@ -102,6 +102,43 @@ async function refreshCart() {
   renderCart(await request("/api/cart"));
 }
 
+async function followOrder(orderId) {
+  const statusMessage = addMessage(`Following order ${orderId}: waiting for status…`, "genie");
+  try {
+    const response = await fetch(`/api/orders/${encodeURIComponent(orderId)}/stream`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const body = await response.json();
+      throw new Error(body.error || "Could not follow this order");
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop();
+      for (const block of blocks) {
+        const event = block.match(/^event: (.+)$/m)?.[1];
+        const data = block.match(/^data: (.+)$/m)?.[1];
+        if (!event || !data) continue;
+        const payload = JSON.parse(data);
+        if (event === "status") {
+          statusMessage.textContent = `Order ${orderId}: ${payload.status.replaceAll("_", " ")}`;
+          statusMessage.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        } else if (event === "error") {
+          throw new Error(payload.error || "Order tracking failed");
+        }
+      }
+    }
+  } catch (error) {
+    statusMessage.textContent = `Order tracking: ${error.message}`;
+  }
+}
+
 async function ensureToken() {
   if (!token) {
     const data = await request("/api/eval/token", {
@@ -157,6 +194,10 @@ async function sendChat(message) {
           replyNode.textContent += payload.text;
           replyNode.scrollIntoView({ block: "nearest", behavior: "smooth" });
         }
+        if (event === "error") {
+          replyNode.textContent = payload.error || "Genie could not process that request";
+          replyNode.classList.add("error");
+        }
         if (event === "done") result = payload;
       }
     }
@@ -171,6 +212,7 @@ async function sendChat(message) {
         awaitingConfirmation = false;
         confirmation.classList.add("hidden");
       }
+      if (result.order?.order_id) followOrder(result.order.order_id);
     }
   } catch (error) {
     replyNode.textContent = error.message;

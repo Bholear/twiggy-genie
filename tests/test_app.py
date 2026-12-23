@@ -81,6 +81,56 @@ class CommerceTests(unittest.TestCase):
         placed = app.genie_chat(self.user, "yes")
         self.assertEqual(placed["order"]["status"], "PLACED")
 
+    def test_genie_recalls_users_usual_from_past_orders(self):
+        app.add_to_cart(self.user, "d-paneer", 1)
+        preview = app.preview_order(self.user)
+        app.place_order(self.user, preview["confirmation_id"])
+
+        recalled = app.genie_chat(self.user, "your usual from Green Theory?")
+        self.assertTrue(recalled["awaiting_confirmation"])
+        self.assertEqual(recalled["cart"]["items"][0]["dish_id"], "d-paneer")
+        self.assertIn("Your usual", recalled["reply"])
+
+        unsafe_user = {**self.user, "allergens": ["dairy"]}
+        with self.assertRaisesRegex(app.APIError, "no longer fits"):
+            app.usual_order(unsafe_user, "Green Theory")
+
+    def test_preference_memory_is_user_scoped_and_resolves_possessive_names(self):
+        app.add_to_cart(self.user, "d-vegbiryani", 1)
+        preview = app.preview_order(self.user)
+        app.place_order(self.user, preview["confirmation_id"])
+        memory = app.usual_order(self.user, "Meghana's")
+        self.assertEqual(memory["restaurant"]["name"], "Meghana Foods")
+
+        other_token, _ = app.create_user({
+            "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500,
+        })
+        other = app.authorize({"Authorization": f"Bearer {other_token}"})
+        with self.assertRaisesRegex(app.APIError, "no past orders"):
+            app.usual_order(other, "Meghana's")
+
+    def test_chat_tool_trace_is_streamed_as_tools_run(self):
+        events = []
+        result = app.genie_chat(self.user, "spicy vegetarian under 300", progress=lambda name, payload: events.append(name))
+        self.assertEqual(events.count("tool"), len(result["trace"]))
+        self.assertEqual(events[0], "tool")
+        self.assertTrue(result["awaiting_confirmation"])
+
+    def test_chat_sse_sends_tool_events_before_reply(self):
+        request = urllib.request.Request(
+            f"{self.base_url}/api/genie/chat/stream",
+            data=json.dumps({"message": "something nice"}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request) as response:
+            stream = response.read().decode()
+        self.assertLess(stream.index("event: tool"), stream.index("event: token"))
+        self.assertIn("event: done", stream)
+
     def test_order_status_simulator_advances_lifecycle(self):
         app.add_to_cart(self.user, "d-paneer", 1)
         preview = app.preview_order(self.user)
@@ -92,6 +142,24 @@ class CommerceTests(unittest.TestCase):
                            (app.now() - seconds, order["order_id"]))
                 db.commit()
             self.assertEqual(app.track_order(self.user, order["order_id"])["status"], expected)
+
+    def test_order_status_stream_pushes_terminal_update(self):
+        app.add_to_cart(self.user, "d-paneer", 1)
+        preview = app.preview_order(self.user)
+        order = app.place_order(self.user, preview["confirmation_id"])
+        with app.connect() as db:
+            db.execute("UPDATE orders SET placed_at=? WHERE id=?",
+                       (app.now() - 23, order["order_id"]))
+            db.commit()
+        request = urllib.request.Request(
+            f"{self.base_url}/api/orders/{order['order_id']}/stream",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            stream = response.read().decode()
+        self.assertIn("event: status", stream)
+        self.assertIn('"status": "DELIVERED"', stream)
+        self.assertIn("event: done", stream)
 
     def test_high_value_cart_requires_second_explicit_approval(self):
         token, _ = app.create_user({

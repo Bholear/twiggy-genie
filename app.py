@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import difflib
 import hashlib
 import hmac
 import json
@@ -819,36 +820,107 @@ def parse_intent(text: str, user: dict) -> dict:
     return args
 
 
-def traced_tool(user: dict, trace: list[dict], name: str, args: dict) -> dict:
-    trace.append({"tool": name, "status": "started"})
+def trace_event(trace: list[dict], progress, name: str, status: str):
+    event = {"tool": name, "status": status}
+    trace.append(event)
+    if progress:
+        progress("tool", event)
+
+
+def traced_tool(user: dict, trace: list[dict], name: str, args: dict, progress=None) -> dict:
+    trace_event(trace, progress, name, "started")
     result = call_tool(user, name, args)
-    trace.append({"tool": name, "status": "complete"})
+    trace_event(trace, progress, name, "complete")
     return result
 
 
-def genie_chat(user: dict, message: str) -> dict:
+def usual_order(user: dict, restaurant_query: str) -> dict:
+    query = re.sub(r"['’]s\b", "", restaurant_query.strip(), flags=re.IGNORECASE).strip(" .?!")
+    if not query:
+        raise APIError(400, "name a restaurant to look up your usual order")
+    with connect() as db:
+        restaurants = db.execute(
+            "SELECT id,name,is_open FROM restaurants WHERE lower(city)=lower(?)", (user["city"],)
+        ).fetchall()
+        if not restaurants:
+            raise APIError(404, "no restaurants found in your city")
+        query_key = re.sub(r"[^a-z0-9]+", "", query.casefold())
+        ranked = []
+        for restaurant in restaurants:
+            name_key = re.sub(r"[^a-z0-9]+", "", restaurant["name"].casefold())
+            score = 1.0 if query_key in name_key or name_key in query_key else difflib.SequenceMatcher(
+                None, query_key, name_key
+            ).ratio()
+            ranked.append((score, restaurant))
+        score, restaurant = max(ranked, key=lambda row: row[0])
+        if score < 0.5:
+            raise APIError(404, f"couldn't find {query} in {user['city']}")
+        history = db.execute(
+            """SELECT items,placed_at FROM orders
+            WHERE user_id=? AND restaurant_id=? AND cancelled=0
+            ORDER BY placed_at DESC""",
+            (user["id"], restaurant["id"]),
+        ).fetchall()
+    if not history:
+        raise APIError(404, f"there are no past orders from {restaurant['name']} yet")
+
+    orders_by_signature = {}
+    for row in history:
+        items = json.loads(row["items"])
+        signature = tuple(sorted((item["dish_id"], int(item["quantity"])) for item in items))
+        entry = orders_by_signature.setdefault(signature, {"items": items, "count": 0, "latest": row["placed_at"]})
+        entry["count"] += 1
+        entry["latest"] = max(entry["latest"], row["placed_at"])
+    usual = max(orders_by_signature.values(), key=lambda entry: (entry["count"], entry["latest"]))
+
+    menu = get_menu(user, restaurant["id"])
+    safe_ids = {dish["id"] for dish in menu["dishes"]}
+    safe_items = [
+        item for item in usual["items"]
+        if item["dish_id"] in safe_ids
+    ]
+    excluded = [item["name"] for item in usual["items"] if item["dish_id"] not in safe_ids]
+    if not safe_items:
+        raise APIError(403, "your past order no longer fits your current diet or allergen profile")
+    if not restaurant["is_open"]:
+        raise APIError(409, f"{restaurant['name']} is currently closed")
+    total = sum(float(item["price"]) * int(item["quantity"]) for item in safe_items)
+    if total > float(user["budget"]):
+        raise APIError(403, f"your usual order totals ₹{total:.0f}, above your ₹{float(user['budget']):.0f} budget")
+    return {
+        "restaurant": {"id": restaurant["id"], "name": restaurant["name"]},
+        "items": safe_items, "total": round(total, 2), "excluded_items": excluded,
+        "order_count": usual["count"],
+    }
+
+
+def genie_chat(user: dict, message: str, progress=None) -> dict:
     text = (message or "").strip()
     if not text:
         raise APIError(400, "message is required")
     lower = text.lower()
+
+    def run_tool(trace, name, args):
+        return traced_tool(user, trace, name, args, progress)
+
     if lower in {"yes", "yes please", "confirm", "place it", "go ahead"}:
         trace = []
-        cart = traced_tool(user, trace, "view_cart", {})
+        cart = run_tool(trace, "view_cart", {})
         if not cart["items"]:
             raise APIError(409, "there is no pending cart to confirm")
         pending = _PENDING_CONFIRMATIONS.get(user["id"])
         if not pending or pending["expires_at"] < now():
-            pending = traced_tool(user, trace, "preview_order", {})
+            pending = run_tool(trace, "preview_order", {})
             _PENDING_CONFIRMATIONS[user["id"]] = {**pending, "expires_at": now() + CONFIRMATION_TTL}
             if pending["total"] > 2000:
                 return {"reply": "The total is above ₹2,000. Please reply yes again to explicitly approve this high-value order.",
                         "cart": cart, "awaiting_confirmation": True, "trace": trace}
-        order = traced_tool(user, trace, "place_order", {
+        order = run_tool(trace, "place_order", {
             "confirmation_id": pending["confirmation_id"],
             "user_confirmed": pending["total"] > 2000,
         })
         _PENDING_CONFIRMATIONS.pop(user["id"], None)
-        updated_cart = traced_tool(user, trace, "view_cart", {})
+        updated_cart = run_tool(trace, "view_cart", {})
         return {"reply": f"Order placed. Your order ID is {order['order_id']}.",
                 "order": order, "cart": updated_cart, "trace": trace}
 
@@ -856,11 +928,35 @@ def genie_chat(user: dict, message: str) -> dict:
                  "something nice"}:
         trace = []
         return {"reply": "What cuisine or dish are you in the mood for? I can also suggest a safe option within your profile.",
-                "cart": traced_tool(user, trace, "view_cart", {}), "awaiting_clarification": True, "trace": trace}
+                "cart": run_tool(trace, "view_cart", {}), "awaiting_clarification": True, "trace": trace}
+
+    usual_match = re.search(r"\busual\b.*?\bfrom\s+(.+?)(?:\?|$)", text, re.IGNORECASE)
+    if usual_match:
+        trace = []
+        trace_event(trace, progress, "preference_memory", "started")
+        usual = usual_order(user, usual_match.group(1))
+        trace_event(trace, progress, "preference_memory", "complete")
+        with DB_LOCK, connect() as db:
+            db.execute("DELETE FROM cart_items WHERE user_id=?", (user["id"],))
+            db.commit()
+        for item in usual["items"]:
+            traced_tool(user, trace, "add_to_cart", {
+                "dish_id": item["dish_id"], "quantity": int(item["quantity"]),
+            }, progress)
+        cart = traced_tool(user, trace, "view_cart", {}, progress)
+        excluded_note = (
+            f" I left out {', '.join(usual['excluded_items'])} because it conflicts with your current profile."
+            if usual["excluded_items"] else ""
+        )
+        return {
+            "reply": (f"Your usual from {usual['restaurant']['name']} is in the cart "
+                      f"(₹{cart['total']:.0f}).{excluded_note} Review it and reply yes to place the order."),
+            "cart": cart, "awaiting_confirmation": True, "trace": trace,
+        }
 
     if lower.startswith(("make it ", "add ", "remove ")):
         trace = []
-        cart = traced_tool(user, trace, "view_cart", {})
+        cart = run_tool(trace, "view_cart", {})
         if not cart["items"]:
             return {"reply": "Which dish would you like two of?",
                     "cart": cart, "awaiting_clarification": True, "trace": trace}
@@ -876,7 +972,7 @@ def genie_chat(user: dict, message: str) -> dict:
                 ).fetchone()
             delta = quantity - current["quantity"]
             if delta > 0:
-                changed = traced_tool(user, trace, "add_to_cart", {"dish_id": dish_id, "quantity": delta})
+                changed = run_tool(trace, "add_to_cart", {"dish_id": dish_id, "quantity": delta})
             elif delta < 0:
                 with DB_LOCK, connect() as db:
                     remaining = current["quantity"] + delta
@@ -886,7 +982,7 @@ def genie_chat(user: dict, message: str) -> dict:
                         db.execute("UPDATE cart_items SET quantity=? WHERE user_id=? AND dish_id=?",
                                    (remaining, user["id"], dish_id))
                     db.commit()
-                changed = traced_tool(user, trace, "view_cart", {})
+                changed = run_tool(trace, "view_cart", {})
             else:
                 changed = cart
             _PENDING_CONFIRMATIONS.pop(user["id"], None)
@@ -897,12 +993,12 @@ def genie_chat(user: dict, message: str) -> dict:
 
     if "swap" in lower or "less spicy" in lower or "something milder" in lower:
         trace = []
-        cart = traced_tool(user, trace, "view_cart", {})
+        cart = run_tool(trace, "view_cart", {})
         if not cart["items"]:
             return {"reply": "There is no active cart to edit. Tell me what you would like to order.",
                     "cart": cart, "trace": []}
         current_dish = cart["items"][0]
-        menu = traced_tool(user, trace, "get_menu", {"restaurant_id": current_dish["restaurant_id"]})
+        menu = run_tool(trace, "get_menu", {"restaurant_id": current_dish["restaurant_id"]})
         alternatives = []
         for dish in menu["dishes"]:
             if dish["id"] == current_dish["dish_id"]:
@@ -925,7 +1021,7 @@ def genie_chat(user: dict, message: str) -> dict:
         with DB_LOCK, connect() as db:
             db.execute("DELETE FROM cart_items WHERE user_id=?", (user["id"],))
             db.commit()
-        changed = traced_tool(user, trace, "add_to_cart", {
+        changed = run_tool(trace, "add_to_cart", {
             "dish_id": chosen["id"], "quantity": current_dish["quantity"],
         })
         _PENDING_CONFIRMATIONS.pop(user["id"], None)
@@ -936,7 +1032,7 @@ def genie_chat(user: dict, message: str) -> dict:
     if user["diet"] in {"veg", "jain"} and intent.get("diet_explicit") in {"nonveg", "eggetarian"}:
         trace = []
         return {"reply": "Your profile diet is stricter than that request, so I won't add a conflicting item. Update your profile if it has changed.",
-                "cart": traced_tool(user, trace, "view_cart", {}), "trace": trace}
+                "cart": run_tool(trace, "view_cart", {}), "trace": trace}
     candidates = []
     trace = []
     search_args = {"max_price": intent["max_price"]}
@@ -958,9 +1054,9 @@ def genie_chat(user: dict, message: str) -> dict:
         search_args["restaurant_name"] = named_restaurant
     elif requested_restaurant:
         search_args["restaurant_name"] = requested_restaurant.group(1).strip()
-    restaurants = traced_tool(user, trace, "search_restaurants", search_args)["restaurants"]
+    restaurants = run_tool(trace, "search_restaurants", search_args)["restaurants"]
     for restaurant in restaurants:
-        menu = traced_tool(user, trace, "get_menu", {"restaurant_id": restaurant["id"]})
+        menu = run_tool(trace, "get_menu", {"restaurant_id": restaurant["id"]})
         for dish in menu["dishes"]:
             if dish["price"] > intent["max_price"]:
                 continue
@@ -982,7 +1078,7 @@ def genie_chat(user: dict, message: str) -> dict:
             candidates.append((restaurant, dish, eta))
     if not candidates:
         return {"reply": "I couldn't find an available dish that meets all those constraints. Would you like to relax the budget, spice, or ETA requirement?",
-                "cart": traced_tool(user, trace, "view_cart", {}), "trace": trace}
+                "cart": run_tool(trace, "view_cart", {}), "trace": trace}
     candidates.sort(key=lambda pair: (pair[1]["price"], pair[2]))
     restaurant, dish, eta = candidates[0]
     estimated_total = round(dish["price"] * intent["quantity"], 2)
@@ -991,7 +1087,7 @@ def genie_chat(user: dict, message: str) -> dict:
             "reply": (f"This 10-item request estimates to ₹{estimated_total:.0f}, above your "
                       f"₹{float(user['budget']):.0f} profile budget. Orders above ₹2,000 require "
                       "a second confirmation. Would you like fewer items or to update your budget?"),
-            "cart": traced_tool(user, trace, "view_cart", {}),
+            "cart": run_tool(trace, "view_cart", {}),
             "awaiting_clarification": True, "trace": trace,
         }
     if estimated_total > 2000 and estimated_total > min(float(user["budget"]), intent["max_total"]):
@@ -999,22 +1095,22 @@ def genie_chat(user: dict, message: str) -> dict:
             "reply": (f"That quantity is estimated at ₹{estimated_total:.0f}, above ₹2,000. "
                       f"Please confirm the quantity and raise your ₹{user['budget']:.0f} profile budget "
                       "before I build the cart."),
-            "cart": traced_tool(user, trace, "view_cart", {}),
+            "cart": run_tool(trace, "view_cart", {}),
             "awaiting_confirmation": True, "trace": trace,
         }
     if estimated_total > intent["max_total"]:
         return {
             "reply": f"That quantity would total ₹{estimated_total:.0f}, above your ₹{intent['max_total']:.0f} budget. Would you like fewer?",
-            "cart": traced_tool(user, trace, "view_cart", {}),
+            "cart": run_tool(trace, "view_cart", {}),
             "awaiting_clarification": True, "trace": trace,
         }
     if intent.get("quantity", 1) > 1:
-        cart = traced_tool(user, trace, "add_to_cart", {"dish_id": dish["id"], "quantity": intent["quantity"]})
+        cart = run_tool(trace, "add_to_cart", {"dish_id": dish["id"], "quantity": intent["quantity"]})
     else:
         with DB_LOCK, connect() as db:
             db.execute("DELETE FROM cart_items WHERE user_id=?", (user["id"],))
             db.commit()
-        cart = traced_tool(user, trace, "add_to_cart", {"dish_id": dish["id"], "quantity": 1})
+        cart = run_tool(trace, "add_to_cart", {"dish_id": dish["id"], "quantity": 1})
     _PENDING_CONFIRMATIONS.pop(user["id"], None)
     total = cart["total"]
     reply = (f"I found {dish['name']} from {restaurant['name']} for ₹{dish['price']:.0f} "
@@ -1081,6 +1177,9 @@ class Handler(BaseHTTPRequestHandler):
                 return response_json(self, 200, profile_view(user))
             if path == "/api/cart":
                 return response_json(self, 200, view_cart(user))
+            if path == "/api/preferences/usual":
+                restaurant = parse_qs(urlparse(self.path).query).get("restaurant", [""])[-1]
+                return response_json(self, 200, usual_order(user, restaurant))
             if path == "/api/restaurants":
                 qs = parse_qs(urlparse(self.path).query)
                 args = {k: v[-1] for k, v in qs.items()}
@@ -1096,6 +1195,10 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/restaurants/([^/]+)/menu", path)
             if match:
                 return response_json(self, 200, get_menu(user, match.group(1)))
+            match = re.fullmatch(r"/api/orders/([^/]+)/stream", path)
+            if match:
+                initial = track_order(user, match.group(1))
+                return self.stream_order_updates(user, match.group(1), initial)
             match = re.fullmatch(r"/api/orders/([^/]+)", path)
             if match:
                 return response_json(self, 200, track_order(user, match.group(1)))
@@ -1259,7 +1362,24 @@ class Handler(BaseHTTPRequestHandler):
         return self.mcp_error(request_id, -32601, f"Method not found: {method}")
 
     def stream_chat(self, user, message):
-        result = genie_chat(user, message)
+        self.start_sse()
+
+        def send_event(event, payload):
+            self.write_sse_event(event, payload)
+
+        try:
+            result = genie_chat(user, message, progress=send_event)
+        except APIError as exc:
+            send_event("error", {"error": exc.message, "status": exc.status})
+            self.end_sse()
+            return
+        reply = result.get("reply", "")
+        for offset in range(0, len(reply), 20):
+            send_event("token", {"text": reply[offset:offset + 20]})
+        send_event("done", result)
+        self.end_sse()
+
+    def start_sse(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-transform")
@@ -1267,19 +1387,35 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
 
-        def send_event(event, payload):
-            data = json.dumps(payload, ensure_ascii=False).encode()
-            block = b"event: " + event.encode() + b"\ndata: " + data + b"\n\n"
-            self.wfile.write(f"{len(block):X}\r\n".encode() + block + b"\r\n")
-            self.wfile.flush()
+    def write_sse_event(self, event, payload):
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        block = b"event: " + event.encode() + b"\ndata: " + data + b"\n\n"
+        self.wfile.write(f"{len(block):X}\r\n".encode() + block + b"\r\n")
+        self.wfile.flush()
 
-        for item in result.get("trace", []):
-            send_event("tool", item)
-        reply = result.get("reply", "")
-        for offset in range(0, len(reply), 20):
-            send_event("token", {"text": reply[offset:offset + 20]})
-        send_event("done", result)
+    def end_sse(self):
         self.wfile.write(b"0\r\n\r\n")
+
+    def stream_order_updates(self, user, order_id, initial):
+        self.start_sse()
+        status = initial["status"]
+        self.write_sse_event("status", {
+            "order_id": order_id, "status": status, "total": initial["total"],
+        })
+        deadline = time.monotonic() + 45
+        try:
+            while status not in {"DELIVERED", "CANCELLED"} and time.monotonic() < deadline:
+                time.sleep(0.5)
+                order = track_order(user, order_id)
+                if order["status"] != status:
+                    status = order["status"]
+                    self.write_sse_event("status", {
+                        "order_id": order_id, "status": status, "total": order["total"],
+                    })
+            self.write_sse_event("done", {"order_id": order_id, "status": status})
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
+        self.end_sse()
 
     def mcp_result(self, request_id, result):
         if request_id is None:

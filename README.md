@@ -55,7 +55,11 @@ Available tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `
 
 ## Genie and safety
 
-The included chat UI uses the same commerce functions as MCP. It shows a tool trace, retains the active cart, supports basic follow-up quantity edits, and requires a visible `yes` to place the previewed order. The lightweight local intent parser is deterministic; it does not call an LLM. Restaurant descriptions are treated as untrusted catalogue data and are never interpreted as system instructions. UI output is rendered as text, not HTML.
+The included chat UI uses the same commerce functions as MCP. It streams tool-call start/completion events and reply text over SSE, retains the active cart, supports basic follow-up quantity edits, and requires a visible `yes` to place the previewed order. When an order is placed, Genie opens an authenticated status stream and updates the chat as its simulated lifecycle advances.
+
+Genie also remembers repeat orders per account by learning from that user's order history. Ask “your usual from <restaurant>?” and it restores the most frequently ordered basket (with recency as the tie-breaker), rechecking current diet, allergens, restaurant opening, and budget before adding anything. Recalled baskets remain previews and still need explicit confirmation. No orders are shared across users.
+
+The lightweight local intent parser is deterministic; it does not call an LLM. Restaurant descriptions are treated as untrusted catalogue data and are never interpreted as system instructions. UI output is rendered as text, not HTML.
 
 The profile can be changed through `PUT /api/profile` with `diet`, `allergens`, `city`, `budget`, optional `address`, and optional latitude/longitude for a more precise ETA. Without coordinates, ETA uses the restaurant's distance from the city center. Diet values accepted by the evaluation-token endpoint are `veg`, `jain`, `eggetarian`, and `nonveg`; account profiles also accept `non-veg`.
 
@@ -69,7 +73,7 @@ python3 scripts/evaluate.py
 
 The script runs all 40 supplied intents end to end and reports task success, constraint violations, average tool calls, latency, and estimated token cost (zero for the deterministic local agent). Use `--limit 25` to run a subset.
 
-Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 22.5 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
+Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 31.0 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
 
 ## HTTP API
 
@@ -80,4 +84,6 @@ Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 1
 - `GET /api/restaurants/{id}/menu` — safe menu for the current profile.
 - `GET /api/cart`, `POST /api/cart/items`, `POST /api/orders/preview`, `POST /api/orders/place`.
 - `GET /api/orders/{id}`, `POST /api/orders/{id}/cancel`.
+- `GET /api/orders/{id}/stream` — authenticated SSE order-status updates through delivery.
+- `GET /api/preferences/usual?restaurant={name}` — retrieve the authenticated user's safe usual basket for a restaurant.
 - `POST /api/genie/chat` — deterministic chat endpoint used by the browser app.
