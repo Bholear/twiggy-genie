@@ -63,6 +63,13 @@ The lightweight local intent parser is deterministic; it does not call an LLM. R
 
 The profile can be changed through `PUT /api/profile` with `diet`, `allergens`, `city`, `budget`, optional `address`, and optional latitude/longitude for a more precise ETA. Without coordinates, ETA uses the restaurant's distance from the city center. Diet values accepted by the evaluation-token endpoint are `veg`, `jain`, `eggetarian`, and `nonveg`; account profiles also accept `non-veg`.
 
+### Bonus features
+
+- **Voice:** Use the microphone button in a supported browser (Chrome/Edge); grant microphone access. Choose Hindi/Hinglish or English (India). Enable “Speak replies” for speech output. Browser speech features may not be available in every browser.
+- **Hinglish:** Common romanized Hindi phrases are normalized before applying the existing safety and intent rules (for example, “mujhe spicy veg 300 ke andar bina peanuts”).
+- **Group orders:** Create a group and share its invite link. Joined members add items from personalized suggestions or copy items from their personal cart. Every item must be safe for every member, the owner previews the shared basket, and only the owner can place it. Group checkout remains subject to the owner's budget and explicit confirmation.
+- **Contextual suggestions:** Suggestions consider local time and, when reachable, current weather from Open-Meteo using public city-center coordinates only. Weather outages are reported in the UI and fall back to time-of-day suggestions.
+
 ## Evaluation
 
 Run:
@@ -73,7 +80,7 @@ python3 scripts/evaluate.py
 
 The script runs all 40 supplied intents end to end and reports task success, constraint violations, average tool calls, latency, and estimated token cost (zero for the deterministic local agent). Use `--limit 25` to run a subset.
 
-Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 31.0 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
+Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 24.3 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
 
 ## HTTP API
 
@@ -86,4 +93,7 @@ Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 1
 - `GET /api/orders/{id}`, `POST /api/orders/{id}/cancel`.
 - `GET /api/orders/{id}/stream` — authenticated SSE order-status updates through delivery.
 - `GET /api/preferences/usual?restaurant={name}` — retrieve the authenticated user's safe usual basket for a restaurant.
+- `GET /api/suggestions` — profile-safe picks based on local time and optional city-center weather.
+- `POST /api/groups`, `POST /api/groups/join`, `GET /api/groups/{id}` — create, join, and view a shared cart.
+- `POST /api/groups/{id}/items`, `POST /api/groups/{id}/preview`, `POST /api/groups/{id}/place` — add, preview, and owner-checkout group items.
 - `POST /api/genie/chat` — deterministic chat endpoint used by the browser app.

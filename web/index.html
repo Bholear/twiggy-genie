@@ -22,13 +22,29 @@
           <h1>What sounds good?</h1>
           <p>Tell Genie what you’re craving. Your diet and allergens are checked before anything reaches your cart.</p>
         </div>
+        <section class="suggestion-panel" aria-label="Personalized suggestions">
+          <div class="suggestion-heading">
+            <div><div class="eyebrow">A LITTLE INSPIRATION</div><h2 id="suggestion-title">Suggestions for you</h2></div>
+            <button id="refresh-suggestions" class="quiet-button" type="button">Refresh</button>
+          </div>
+          <p id="weather-note" class="weather-note">Checking local time and weather…</p>
+          <div id="suggestions" class="suggestions"></div>
+        </section>
         <div id="messages" class="messages" aria-live="polite"></div>
         <form id="chat-form" class="composer">
           <label class="sr-only" for="message">Message Genie</label>
-          <input id="message" autocomplete="off" placeholder="Try “spicy vegetarian under ₹300, no peanuts”">
+          <input id="message" autocomplete="off" placeholder="Try English or Hinglish: “kuch spicy veg, 300 ke andar”">
+          <button id="voice-input" class="voice-button" type="button" aria-label="Start voice input" title="Speak to Genie">🎙</button>
+          <select id="voice-language" class="voice-language" aria-label="Voice language">
+            <option value="hi-IN">हिंदी / Hinglish</option>
+            <option value="en-IN">English (India)</option>
+          </select>
           <button id="send" type="submit" aria-label="Send message">Send <span aria-hidden="true">↗</span></button>
         </form>
-        <p class="safety-note">Genie always shows your cart and waits for your approval before ordering.</p>
+        <div class="composer-note">
+          <p class="safety-note">Genie always shows your cart and waits for your approval before ordering.</p>
+          <label class="speak-toggle"><input id="voice-output" type="checkbox"> Speak replies</label>
+        </div>
       </section>
       <aside class="cart-panel">
         <div class="panel-heading">
@@ -44,6 +60,31 @@
           <p id="confirmation-note"></p>
           <button id="confirm-order" type="button">Yes, place my order</button>
         </div>
+        <section class="group-panel">
+          <div class="eyebrow">ORDER TOGETHER</div>
+          <h2>Group order</h2>
+          <p id="group-help">Create a shared cart or join friends with their invite link.</p>
+          <div id="group-controls" class="group-controls">
+            <button id="create-group" type="button">Create group link</button>
+            <form id="join-group-form">
+              <label class="sr-only" for="group-invite">Invite code</label>
+              <input id="group-invite" placeholder="Paste invite code">
+              <button type="submit" class="secondary">Join</button>
+            </form>
+          </div>
+          <div id="group-active" class="hidden">
+            <div class="group-name-row"><strong id="group-name">Friends' order</strong><span id="group-members"></span></div>
+            <button id="copy-invite" class="quiet-button" type="button">Copy invite link</button>
+            <button id="share-personal-cart" class="secondary group-full-button" type="button">Add my cart to group</button>
+            <div id="group-cart-items" class="group-cart-items empty-state">No items yet. Add one of the suggestions above.</div>
+            <div id="group-cart-total" class="group-total hidden"></div>
+            <button id="checkout-group" class="primary-button hidden" type="button">Preview group order</button>
+            <div id="group-confirm" class="confirmation hidden">
+              <p id="group-confirm-note"></p>
+              <button id="place-group-order" type="button">Place shared order</button>
+            </div>
+          </div>
+        </section>
         <div id="trace" class="trace">
           <div class="trace-title">TOOL ACTIVITY</div>
           <p>Tool calls will appear here as Genie searches and updates your cart.</p>

@@ -28,6 +28,16 @@ button { cursor: pointer; }
 h1, h2 { font-family: inherit; letter-spacing: -1px; }
 h1 { font-size: clamp(32px, 4vw, 48px); line-height: 1.12; margin: 13px 0 12px; }
 .intro p { color: var(--muted); max-width: 580px; line-height: 1.7; margin: 0; }
+.suggestion-panel { background: #edf4ec; border: 1px solid #dfeadd; border-radius: 17px; padding: 18px; margin: 4px 0 12px; }
+.suggestion-heading { display: flex; justify-content: space-between; align-items: center; }
+.suggestion-heading h2 { font-size: 17px; margin: 6px 0 0; }
+.weather-note { color: var(--muted); font-size: 11px; margin: 9px 0 12px; }
+.suggestions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.suggestion-card { background: white; border: 1px solid var(--line); border-radius: 11px; padding: 11px; min-width: 0; }
+.suggestion-card strong { display: block; font-size: 12px; line-height: 1.4; }
+.suggestion-card small { display: block; color: var(--muted); font-size: 10px; margin: 4px 0 8px; }
+.suggestion-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.suggestion-actions button, .group-controls button, .secondary { border: 0; border-radius: 7px; background: var(--mint); color: var(--green); padding: 7px 9px; font-size: 10px; font-weight: 700; }
 .messages { flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 18px 0 24px; }
 .message { width: fit-content; max-width: min(82%, 620px); padding: 13px 16px; border-radius: 17px; line-height: 1.55; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message.genie { background: #fff; border: 1px solid var(--line); border-top-left-radius: 4px; }
@@ -36,6 +46,12 @@ h1 { font-size: clamp(32px, 4vw, 48px); line-height: 1.12; margin: 13px 0 12px; 
 .composer input { flex: 1; min-width: 0; border: 0; outline: 0; padding: 12px 14px; background: transparent; color: var(--ink); }
 .composer button, .primary-button, #confirm-order { border: 0; border-radius: 11px; background: var(--green); color: #fff; font-weight: 700; padding: 12px 19px; }
 .composer button:hover, .primary-button:hover, #confirm-order:hover { background: var(--green-dark); }
+.composer .voice-button { background: var(--mint); color: var(--green); padding: 9px 11px; font-size: 17px; }
+.composer .voice-button.listening { background: #f9e1df; color: #a6342b; }
+.composer .voice-language { border: 0; border-radius: 8px; padding: 0 6px; color: var(--green); background: transparent; font-size: 10px; max-width: 116px; }
+.composer-note { display: flex; align-items: center; justify-content: center; gap: 14px; }
+.speak-toggle { color: var(--muted); font-size: 10px; display: inline-flex; align-items: center; gap: 4px; }
+.safety-note { margin: 13px 0 0; }
 .safety-note { color: var(--muted); font-size: 11px; text-align: center; margin: 13px 0 0; }
 .cart-panel { background: #fff; border: 1px solid var(--line); border-radius: 18px; padding: 22px; height: fit-content; position: sticky; top: 24px; box-shadow: 0 14px 40px #28382108; }
 .panel-heading { display: flex; justify-content: space-between; align-items: center; }
@@ -56,6 +72,24 @@ h1 { font-size: clamp(32px, 4vw, 48px); line-height: 1.12; margin: 13px 0 12px; 
 .trace p { color: var(--muted); font-size: 11px; line-height: 1.5; margin: 9px 0 0; }
 .trace-item { padding: 8px 0 0; color: var(--green); font-size: 11px; }
 .trace-item span { color: var(--muted); }
+.group-panel { border-top: 1px solid var(--line); margin-top: 17px; padding-top: 17px; }
+.group-panel h2 { font-size: 17px; margin: 6px 0; }
+.group-panel > p { font-size: 11px; line-height: 1.5; color: var(--muted); margin: 7px 0 12px; }
+.group-controls { display: grid; gap: 8px; }
+.group-controls > button { width: 100%; padding: 9px; }
+.group-controls form { display: flex; gap: 6px; }
+.group-controls input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 7px; padding: 8px; font-size: 11px; }
+.group-controls form button { padding: 8px 11px; }
+.group-name-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+.group-name-row span { color: var(--muted); font-size: 10px; }
+.group-full-button { width: 100%; margin-top: 6px; }
+.group-cart-items { margin: 8px 0; max-height: 160px; overflow-y: auto; }
+.group-item-actions { display: grid; justify-items: end; gap: 5px; }
+.group-item-actions button { padding: 3px 6px; border: 0; border-radius: 5px; background: #f3f4ef; color: var(--muted); font-size: 9px; }
+.group-total { display: flex; justify-content: space-between; font-size: 12px; border-top: 1px solid var(--line); padding: 9px 0; }
+.group-panel .primary-button { padding: 10px; font-size: 11px; }
+.group-panel .confirmation { margin-bottom: 4px; }
+.group-invite-hint { color: var(--green) !important; }
 .account { border-top: 1px solid var(--line); margin-top: 17px; padding-top: 14px; color: var(--muted); font-size: 12px; }
 .account summary { cursor: pointer; }
 .account form { display: grid; gap: 10px; padding-top: 12px; }
@@ -83,5 +117,8 @@ dialog .panel-heading { margin-bottom: 4px; }
   .profile-label { display: none; }
   .layout { padding: 27px 17px 40px; }
   .message { max-width: 92%; }
-  .composer input { padding-left: 9px; font-size: 13px; }
+  .composer input { padding-left: 9px; font-size: 12px; }
+  .composer .voice-language { max-width: 75px; font-size: 9px; }
+  .composer button { padding: 11px 12px; }
+  .suggestions { grid-template-columns: 1fr; }
 }

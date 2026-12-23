@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import app
 
@@ -33,6 +34,10 @@ class CommerceTests(unittest.TestCase):
         with app.connect() as db:
             db.execute("DELETE FROM cart_items")
             db.execute("DELETE FROM confirmations")
+            db.execute("DELETE FROM group_cart_items")
+            db.execute("DELETE FROM group_confirmations")
+            db.execute("DELETE FROM group_members")
+            db.execute("DELETE FROM groups")
             db.execute("DELETE FROM orders")
             db.execute("DELETE FROM tokens")
             db.execute("DELETE FROM users")
@@ -108,6 +113,117 @@ class CommerceTests(unittest.TestCase):
         other = app.authorize({"Authorization": f"Bearer {other_token}"})
         with self.assertRaisesRegex(app.APIError, "no past orders"):
             app.usual_order(other, "Meghana's")
+
+    def test_hinglish_ordering_is_normalized_before_constraint_matching(self):
+        normalized = app.normalize_hinglish(
+            "Mujhe spicy veg khana chahiye 300 ke andar bina peanuts"
+        )
+        self.assertIn("spicy veg", normalized)
+        self.assertIn("under 300", normalized)
+        self.assertIn("without peanuts", normalized)
+        result = app.genie_chat(self.user, "Mujhe spicy veg khana chahiye 300 ke andar bina peanuts")
+        self.assertTrue(result["awaiting_confirmation"])
+        self.assertLessEqual(result["cart"]["total"], 300)
+        self.assertTrue(all("peanut" not in item["allergens"] for item in result["cart"]["items"]))
+
+    def test_group_order_invite_shared_cart_and_all_member_safety(self):
+        group = app.create_group(self.user, "Team lunch")
+        member_token, _ = app.create_user({
+            "diet": "veg", "allergens": ["dairy"], "city": "Bengaluru", "budget": 500,
+        })
+        member = app.authorize({"Authorization": f"Bearer {member_token}"})
+        joined = app.join_group(member, group["invite_code"])
+        self.assertEqual(joined["id"], group["id"])
+        with self.assertRaisesRegex(app.APIError, "every group member"):
+            app.add_group_item(self.user, group["id"], "d-paneer", 1)
+
+        app.add_group_item(member, group["id"], "d-garden-bowl", 1)
+        state = app.group_view(self.user, group["id"])
+        self.assertEqual(state["member_count"], 2)
+        self.assertEqual(state["items"][0]["added_by"], member["id"])
+        preview = app.group_preview(self.user, group["id"])
+        with self.assertRaisesRegex(app.APIError, "only the group owner"):
+            app.group_preview(member, group["id"])
+        order = app.place_group_order(self.user, group["id"], preview["confirmation_id"])
+        self.assertEqual(order["status"], "PLACED")
+        with self.assertRaisesRegex(app.APIError, "invalid or already used"):
+            app.place_group_order(self.user, group["id"], preview["confirmation_id"])
+
+    def test_group_invites_require_cart_safety_and_members_cannot_remove_others_items(self):
+        group = app.create_group(self.user)
+        app.add_group_item(self.user, group["id"], "d-idli", 1)
+
+        unsafe_token, _ = app.create_user({
+            "diet": "jain", "allergens": [], "city": "Bengaluru", "budget": 500,
+        })
+        unsafe_user = app.authorize({"Authorization": f"Bearer {unsafe_token}"})
+        with self.assertRaisesRegex(app.APIError, "conflicts with your diet"):
+            app.join_group(unsafe_user, group["invite_code"])
+
+        safe_token, _ = app.create_user({
+            "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500,
+        })
+        safe_user = app.authorize({"Authorization": f"Bearer {safe_token}"})
+        app.join_group(safe_user, group["invite_code"])
+        with self.assertRaisesRegex(app.APIError, "item contributor or group owner"):
+            app.remove_group_item(safe_user, group["id"], "d-idli")
+        app.remove_group_item(self.user, group["id"], "d-idli")
+        app.add_group_item(safe_user, group["id"], "d-garden-bowl", 1)
+        app.remove_group_item(safe_user, group["id"], "d-garden-bowl")
+
+    def test_time_and_weather_recommendations_are_profile_safe(self):
+        weather = {
+            "available": True, "condition": "rainy", "temperature_c": 18,
+            "message": "Current city-center weather: rainy, 18°C.",
+        }
+        with patch.object(app, "current_weather", return_value=weather), \
+             patch.object(app.time, "localtime", return_value=app.time.struct_time((2026, 12, 23, 18, 0, 0, 2, 357, 0))):
+            suggestions = app.food_suggestions(self.user)
+        self.assertEqual(suggestions["time_of_day"], "evening snacks")
+        self.assertEqual(suggestions["weather"], weather)
+        self.assertTrue(suggestions["suggestions"])
+        for item in suggestions["suggestions"]:
+            menu = app.get_menu(self.user, item["restaurant_id"])
+            dish = next(entry for entry in menu["dishes"] if entry["id"] == item["dish_id"])
+            self.assertNotIn("peanut", dish["allergens"])
+        with patch.object(app, "current_weather", return_value=weather):
+            request = urllib.request.Request(
+                f"{self.base_url}/api/suggestions",
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            with urllib.request.urlopen(request) as response:
+                api_suggestions = json.loads(response.read())
+        self.assertIn("weather", api_suggestions)
+
+    def test_group_order_http_create_join_and_cart_endpoints(self):
+        created_request = urllib.request.Request(
+            f"{self.base_url}/api/groups", data=json.dumps({"name": "Friends"}).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(created_request) as response:
+            created = json.loads(response.read())
+        second_token, _ = app.create_user({
+            "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500,
+        })
+        join_request = urllib.request.Request(
+            f"{self.base_url}/api/groups/join",
+            data=json.dumps({"invite_code": created["invite_code"]}).encode(),
+            headers={"Authorization": f"Bearer {second_token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(join_request) as response:
+            joined = json.loads(response.read())
+        self.assertEqual(joined["id"], created["id"])
+        item_request = urllib.request.Request(
+            f"{self.base_url}/api/groups/{created['id']}/items",
+            data=json.dumps({"dish_id": "d-garden-bowl", "quantity": 1}).encode(),
+            headers={"Authorization": f"Bearer {second_token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(item_request) as response:
+            shared = json.loads(response.read())
+        self.assertEqual(shared["items"][0]["dish_id"], "d-garden-bowl")
 
     def test_chat_tool_trace_is_streamed_as_tools_run(self):
         events = []

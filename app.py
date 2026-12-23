@@ -18,6 +18,8 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 from urllib.parse import parse_qs, unquote, urlparse
 
 
@@ -135,7 +137,8 @@ def init_db() -> None:
               name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
               price REAL NOT NULL, diet TEXT NOT NULL, jain_friendly INTEGER NOT NULL,
               spice_level INTEGER NOT NULL, allergens TEXT NOT NULL,
-              prep_time_min INTEGER NOT NULL, is_available INTEGER NOT NULL
+              prep_time_min INTEGER NOT NULL, is_available INTEGER NOT NULL,
+              rating REAL NOT NULL DEFAULT 4
             );
             CREATE TABLE IF NOT EXISTS cart_items (
               user_id TEXT NOT NULL REFERENCES users(id), dish_id TEXT NOT NULL REFERENCES dishes(id),
@@ -153,6 +156,29 @@ def init_db() -> None:
               total REAL NOT NULL, status TEXT NOT NULL, placed_at INTEGER NOT NULL,
               cancelled INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS groups (
+              id TEXT PRIMARY KEY, invite_code TEXT UNIQUE NOT NULL,
+              owner_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL,
+              created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS group_members (
+              group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+              user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              joined_at INTEGER NOT NULL,
+              PRIMARY KEY(group_id,user_id)
+            );
+            CREATE TABLE IF NOT EXISTS group_cart_items (
+              group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+              dish_id TEXT NOT NULL REFERENCES dishes(id),
+              quantity INTEGER NOT NULL CHECK(quantity > 0),
+              added_by TEXT NOT NULL REFERENCES users(id),
+              PRIMARY KEY(group_id,dish_id)
+            );
+            CREATE TABLE IF NOT EXISTS group_confirmations (
+              id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+              cart_hash TEXT NOT NULL, total REAL NOT NULL,
+              expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
+            );
             CREATE INDEX IF NOT EXISTS idx_restaurants_city ON restaurants(city);
             CREATE INDEX IF NOT EXISTS idx_dishes_restaurant ON dishes(restaurant_id);
             """
@@ -160,6 +186,7 @@ def init_db() -> None:
         for table, column, kind in (
             ("users", "latitude", "REAL"), ("users", "longitude", "REAL"),
             ("restaurants", "latitude", "REAL"), ("restaurants", "longitude", "REAL"),
+            ("dishes", "rating", "REAL NOT NULL DEFAULT 4"),
         ):
             columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
@@ -258,6 +285,7 @@ def load_dataset():
             "allergens": normalize_list(_pick(row, "allergens", "allergy_info", default=[])),
             "prep_time_min": int(float(_pick(row, "prep_time_min", "prep_minutes", "prep_time", "preparation_time", default=20))),
             "is_available": _bool(_pick(row, "is_available", "available", default=True)),
+            "rating": float(_pick(row, "rating", "dish_rating", default=4)),
         })
     return restaurants, dishes
 
@@ -293,11 +321,12 @@ def insert_catalogue(db, restaurants, dishes):
     )
     db.executemany(
         """INSERT OR REPLACE INTO dishes
-        (id,restaurant_id,name,description,price,diet,jain_friendly,spice_level,allergens,prep_time_min,is_available)
-        VALUES (:id,:restaurant_id,:name,:description,:price,:diet,:jain_friendly,:spice_level,:allergens,:prep_time_min,:is_available)""",
+        (id,restaurant_id,name,description,price,diet,jain_friendly,spice_level,allergens,prep_time_min,is_available,rating)
+        VALUES (:id,:restaurant_id,:name,:description,:price,:diet,:jain_friendly,:spice_level,:allergens,:prep_time_min,:is_available,:rating)""",
         [
             {**d, "allergens": json.dumps(normalize_list(d.get("allergens"))),
-             "jain_friendly": int(d["jain_friendly"]), "is_available": int(d["is_available"])}
+             "jain_friendly": int(d["jain_friendly"]), "is_available": int(d["is_available"]),
+             "rating": float(d.get("rating", 4))}
             for d in dishes
         ],
     )
@@ -473,6 +502,253 @@ def view_cart(user: dict) -> dict:
             "restaurant_count": len(restaurants)}
 
 
+def group_for_user(user: dict, group_id: str) -> dict:
+    with connect() as db:
+        group = db.execute(
+            """SELECT g.*, gm.joined_at FROM groups g JOIN group_members gm ON gm.group_id=g.id
+            WHERE g.id=? AND gm.user_id=?""", (group_id, user["id"])
+        ).fetchone()
+    if group is None:
+        raise APIError(404, "group not found or you are not a member")
+    result = row_dict(group)
+    result["is_owner"] = result["owner_id"] == user["id"]
+    return result
+
+
+def create_group(user: dict, name="Friends' order") -> dict:
+    group_id = str(uuid.uuid4())
+    invite_code = secrets.token_urlsafe(18)
+    clean_name = str(name).strip()[:80] or "Friends' order"
+    with DB_LOCK, connect() as db:
+        db.execute(
+            "INSERT INTO groups(id,invite_code,owner_id,name,created_at) VALUES(?,?,?,?,?)",
+            (group_id, invite_code, user["id"], clean_name, now()),
+        )
+        db.execute(
+            "INSERT INTO group_members(group_id,user_id,joined_at) VALUES(?,?,?)",
+            (group_id, user["id"], now()),
+        )
+        db.commit()
+    return {"id": group_id, "name": clean_name, "invite_code": invite_code,
+            "member_count": 1, "is_owner": True}
+
+
+def join_group(user: dict, invite_code: str) -> dict:
+    with DB_LOCK, connect() as db:
+        group = db.execute("SELECT id,name FROM groups WHERE invite_code=?", (invite_code,)).fetchone()
+        if group is None:
+            raise APIError(404, "group invite link is invalid or expired")
+        cart_rows = db.execute(
+            """SELECT d.* FROM group_cart_items gci JOIN dishes d ON d.id=gci.dish_id
+            WHERE gci.group_id=?""", (group["id"],)
+        ).fetchall()
+        if any(not dish_eligible(public_dish(dish), user) for dish in cart_rows):
+            raise APIError(403, "this group's current cart conflicts with your diet or allergens; ask the owner to update it before joining")
+        db.execute(
+            "INSERT OR IGNORE INTO group_members(group_id,user_id,joined_at) VALUES(?,?,?)",
+            (group["id"], user["id"], now()),
+        )
+        db.commit()
+        count = db.execute("SELECT COUNT(*) FROM group_members WHERE group_id=?", (group["id"],)).fetchone()[0]
+    return {"id": group["id"], "name": group["name"], "member_count": count,
+            "is_owner": False}
+
+
+def group_view(user: dict, group_id: str) -> dict:
+    group = group_for_user(user, group_id)
+    with connect() as db:
+        members = db.execute(
+            """SELECT u.id,u.email,u.diet,u.city FROM group_members gm
+            JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at""",
+            (group_id,),
+        ).fetchall()
+        rows = db.execute(
+            """SELECT d.*,gci.quantity,gci.added_by,r.id AS rid,r.name AS restaurant_name
+            FROM group_cart_items gci JOIN dishes d ON d.id=gci.dish_id
+            JOIN restaurants r ON r.id=d.restaurant_id
+            WHERE gci.group_id=? ORDER BY r.name,d.name""", (group_id,)
+        ).fetchall()
+    items = []
+    for row in rows:
+        dish = public_dish(row)
+        items.append({
+            "dish_id": dish["id"], "name": dish["name"], "restaurant_id": row["rid"],
+            "restaurant_name": row["restaurant_name"], "quantity": row["quantity"],
+            "price": dish["price"], "line_total": round(dish["price"] * row["quantity"], 2),
+            "allergens": dish["allergens"], "diet": dish["diet"],
+            "jain_friendly": dish["jain_friendly"], "added_by": row["added_by"],
+        })
+    restaurant_ids = {item["restaurant_id"] for item in items}
+    subtotal = round(sum(item["line_total"] for item in items), 2)
+    return {
+        "id": group["id"], "name": group["name"], "is_owner": group["is_owner"],
+        "member_count": len(members), "members": [dict(member) for member in members],
+        "items": items, "subtotal": subtotal, "total": subtotal,
+        "restaurant_id": next(iter(restaurant_ids)) if len(restaurant_ids) == 1 else None,
+        "restaurant_count": len(restaurant_ids),
+    }
+
+
+def group_participant_profiles(db, group_id: str) -> list[dict]:
+    members = db.execute(
+        """SELECT u.* FROM users u JOIN group_members gm ON gm.user_id=u.id
+        WHERE gm.group_id=?""", (group_id,)
+    ).fetchall()
+    profiles = []
+    for row in members:
+        profile = row_dict(row)
+        profile["allergens"] = normalize_list(profile["allergens"])
+        profiles.append(profile)
+    return profiles
+
+
+def add_group_item(user: dict, group_id: str, dish_id: str, quantity: int) -> dict:
+    if not isinstance(quantity, int) or quantity < 1 or quantity > 50:
+        raise APIError(400, "quantity must be an integer from 1 to 50")
+    group_for_user(user, group_id)
+    with DB_LOCK, connect() as db:
+        dish_row = db.execute(
+            """SELECT d.*,r.is_open FROM dishes d JOIN restaurants r ON r.id=d.restaurant_id
+            WHERE d.id=?""", (dish_id,)
+        ).fetchone()
+        if dish_row is None:
+            raise APIError(404, "dish not found")
+        dish = public_dish(dish_row)
+        if not dish_row["is_open"]:
+            raise APIError(409, "restaurant is closed and cannot accept orders")
+        profiles = group_participant_profiles(db, group_id)
+        if any(not dish_eligible(dish, profile) for profile in profiles):
+            raise APIError(403, "dish is not safe for every group member's diet and allergen profile")
+        current = db.execute(
+            """SELECT d.restaurant_id,gci.quantity FROM group_cart_items gci
+            JOIN dishes d ON d.id=gci.dish_id WHERE gci.group_id=? LIMIT 1""", (group_id,)
+        ).fetchone()
+        if current and current["restaurant_id"] != dish["restaurant_id"]:
+            raise APIError(409, "the shared cart is already with another restaurant")
+        existing = db.execute(
+            "SELECT quantity FROM group_cart_items WHERE group_id=? AND dish_id=?",
+            (group_id, dish_id),
+        ).fetchone()
+        new_quantity = quantity + (existing["quantity"] if existing else 0)
+        owner = next((profile for profile in profiles if profile["id"] == (
+            db.execute("SELECT owner_id FROM groups WHERE id=?", (group_id,)).fetchone()["owner_id"]
+        )), None)
+        current_total = db.execute(
+            """SELECT COALESCE(SUM(d.price*gci.quantity),0) FROM group_cart_items gci
+            JOIN dishes d ON d.id=gci.dish_id WHERE gci.group_id=?""", (group_id,)
+        ).fetchone()[0]
+        proposed = current_total - dish["price"] * (existing["quantity"] if existing else 0) + dish["price"] * new_quantity
+        if owner and proposed > float(owner["budget"]):
+            raise APIError(403, f"group cart exceeds the owner's ₹{float(owner['budget']):.0f} budget")
+        db.execute(
+            """INSERT INTO group_cart_items(group_id,dish_id,quantity,added_by) VALUES(?,?,?,?)
+            ON CONFLICT(group_id,dish_id) DO UPDATE SET
+              quantity=excluded.quantity, added_by=excluded.added_by""",
+            (group_id, dish_id, new_quantity, user["id"]),
+        )
+        db.execute("DELETE FROM group_confirmations WHERE group_id=? AND used=0", (group_id,))
+        db.commit()
+    return group_view(user, group_id)
+
+
+def remove_group_item(user: dict, group_id: str, dish_id: str) -> dict:
+    group = group_for_user(user, group_id)
+    with DB_LOCK, connect() as db:
+        item = db.execute(
+            "SELECT added_by FROM group_cart_items WHERE group_id=? AND dish_id=?",
+            (group_id, dish_id),
+        ).fetchone()
+        if item is None:
+            raise APIError(404, "group cart item not found")
+        if not group["is_owner"] and item["added_by"] != user["id"]:
+            raise APIError(403, "only the item contributor or group owner can remove it")
+        db.execute("DELETE FROM group_cart_items WHERE group_id=? AND dish_id=?", (group_id, dish_id))
+        db.execute("DELETE FROM group_confirmations WHERE group_id=? AND used=0", (group_id,))
+        db.commit()
+    return group_view(user, group_id)
+
+
+def group_preview(user: dict, group_id: str) -> dict:
+    group = group_for_user(user, group_id)
+    if not group["is_owner"]:
+        raise APIError(403, "only the group owner can preview checkout")
+    cart = group_view(user, group_id)
+    if not cart["items"]:
+        raise APIError(400, "shared cart is empty")
+    if cart["restaurant_count"] != 1:
+        raise APIError(409, "all group items must be from one restaurant")
+    with DB_LOCK, connect() as db:
+        profiles = group_participant_profiles(db, group_id)
+        owner = next(profile for profile in profiles if profile["id"] == group["owner_id"])
+        if cart["total"] > float(owner["budget"]):
+            raise APIError(403, "group cart exceeds the owner's current budget")
+        for item in cart["items"]:
+            row = db.execute(
+                """SELECT d.*,r.is_open FROM dishes d JOIN restaurants r ON r.id=d.restaurant_id
+                WHERE d.id=?""", (item["dish_id"],)
+            ).fetchone()
+            if not row["is_open"] or any(
+                not dish_eligible(public_dish(row), profile) for profile in profiles
+            ):
+                raise APIError(403, "shared cart is no longer safe for every member")
+        confirmation_id = secrets.token_urlsafe(24)
+        db.execute(
+            """INSERT INTO group_confirmations(id,group_id,cart_hash,total,expires_at,used)
+            VALUES(?,?,?,?,?,0)""",
+            (confirmation_id, group_id, cart_hash(cart["items"]), cart["total"], now() + CONFIRMATION_TTL),
+        )
+        db.commit()
+    return {**cart, "confirmation_id": confirmation_id,
+            "expires_in_seconds": CONFIRMATION_TTL,
+            "requires_extra_confirmation": cart["total"] > 2000}
+
+
+def place_group_order(user: dict, group_id: str, confirmation_id: str, user_confirmed=False) -> dict:
+    if not confirmation_id:
+        raise APIError(400, "confirmation_id from the group preview is required")
+    group = group_for_user(user, group_id)
+    if not group["is_owner"]:
+        raise APIError(403, "only the group owner can place the shared order")
+    with DB_LOCK, connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        confirmation = db.execute(
+            """SELECT * FROM group_confirmations WHERE id=? AND group_id=?""",
+            (confirmation_id, group_id),
+        ).fetchone()
+        if confirmation is None or confirmation["used"]:
+            raise APIError(409, "group confirmation is invalid or already used")
+        if confirmation["expires_at"] < now():
+            raise APIError(409, "group confirmation has expired; preview again")
+        cart = group_view(user, group_id)
+        if not cart["items"] or cart_hash(cart["items"]) != confirmation["cart_hash"]:
+            raise APIError(409, "shared cart changed after preview; preview it again")
+        profiles = group_participant_profiles(db, group_id)
+        owner = next(profile for profile in profiles if profile["id"] == group["owner_id"])
+        if cart["total"] > float(owner["budget"]):
+            raise APIError(403, "group cart exceeds the owner's current budget")
+        if cart["total"] > 2000 and user_confirmed is not True:
+            raise APIError(403, "orders above ₹2,000 require explicit user_confirmed=true")
+        restaurant_id = cart["restaurant_id"]
+        restaurant = db.execute("SELECT is_open FROM restaurants WHERE id=?", (restaurant_id,)).fetchone()
+        if restaurant is None or not restaurant["is_open"]:
+            raise APIError(409, "restaurant is closed and cannot accept orders")
+        for item in cart["items"]:
+            row = db.execute("SELECT * FROM dishes WHERE id=?", (item["dish_id"],)).fetchone()
+            if row is None or any(not dish_eligible(public_dish(row), profile) for profile in profiles):
+                raise APIError(403, "shared cart contains an item unsafe for a group member")
+        order_id = str(uuid.uuid4())
+        items = [{key: value for key, value in item.items() if key != "added_by"} for item in cart["items"]]
+        db.execute(
+            """INSERT INTO orders(id,user_id,restaurant_id,items,total,status,placed_at,cancelled)
+            VALUES(?,?,?,?,?,'PLACED',?,0)""",
+            (order_id, group["owner_id"], restaurant_id, json.dumps(items), cart["total"], now()),
+        )
+        db.execute("UPDATE group_confirmations SET used=1 WHERE id=?", (confirmation_id,))
+        db.execute("DELETE FROM group_cart_items WHERE group_id=?", (group_id,))
+        db.commit()
+    return {"order_id": order_id, "status": "PLACED", "total": cart["total"], "items": items, "placed_at": now()}
+
+
 def add_to_cart(user: dict, dish_id: str, quantity: int) -> dict:
     if not isinstance(quantity, int) or quantity < 1 or quantity > 50:
         raise APIError(400, "quantity must be an integer from 1 to 50")
@@ -599,6 +875,121 @@ def order_status(order: dict) -> str:
     return "DELIVERED"
 
 
+def current_weather(city: str) -> dict:
+    center = CITY_CENTERS.get(city.casefold())
+    if not center:
+        return {"available": False, "condition": None, "temperature_c": None,
+                "message": "Weather suggestions are unavailable for this city; using time-of-day only."}
+    latitude, longitude = center
+    url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        f"latitude={latitude}&longitude={longitude}&current=temperature_2m,weather_code"
+    )
+    request = Request(url, headers={"User-Agent": "TwiggyGenie/1.0"})
+    try:
+        with urlopen(request, timeout=2.5) as response:
+            payload = json.loads(response.read(16_384))
+        current = payload["current"]
+        code = int(current["weather_code"])
+        if code == 0:
+            condition = "clear"
+        elif code in {1, 2, 3}:
+            condition = "cloudy"
+        elif code in {45, 48}:
+            condition = "foggy"
+        elif code in {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82}:
+            condition = "rainy"
+        elif code in {71, 73, 75, 77, 85, 86}:
+            condition = "snowy"
+        elif code in {95, 96, 99}:
+            condition = "stormy"
+        else:
+            condition = "cloudy"
+        return {
+            "available": True, "condition": condition,
+            "temperature_c": float(current["temperature_2m"]),
+            "message": f"Current city-center weather: {condition}, {float(current['temperature_2m']):.0f}°C.",
+        }
+    except (OSError, URLError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+        return {"available": False, "condition": None, "temperature_c": None,
+                "message": f"Live weather is unavailable ({type(exc).__name__}); using time-of-day only."}
+
+
+def food_suggestions(user: dict, include_weather=True) -> dict:
+    hour = time.localtime().tm_hour
+    if 5 <= hour < 11:
+        period, time_terms = "breakfast", ("dosa", "idli", "upma", "poha", "paratha")
+    elif 11 <= hour < 16:
+        period, time_terms = "lunch", ("thali", "rice", "meal", "curry", "biryani")
+    elif 16 <= hour < 19:
+        period, time_terms = "evening snacks", ("chaat", "vada", "pakora", "snack", "samosa")
+    elif 19 <= hour < 23:
+        period, time_terms = "dinner", ("paneer", "curry", "roti", "noodles", "bowl")
+    else:
+        period, time_terms = "late night", ("soup", "noodles", "rice", "bowl", "idli")
+    weather = current_weather(user["city"]) if include_weather else {
+        "available": False, "condition": None, "temperature_c": None,
+        "message": "Weather suggestions are disabled.",
+    }
+    weather_terms = ()
+    condition = weather.get("condition")
+    if weather.get("available") and condition in {"rainy", "stormy", "foggy", "snowy"}:
+        weather_terms = ("soup", "curry", "pakora", "noodles", "hot")
+    elif weather.get("available") and weather.get("temperature_c", 0) >= 30:
+        weather_terms = ("salad", "juice", "lassi", "light", "fruit", "curd")
+
+    restaurants = restaurant_search(user, {"max_price": float(user["budget"])})
+    candidates = []
+    with connect() as db:
+        for restaurant in restaurants:
+            rows = db.execute(
+                "SELECT * FROM dishes WHERE restaurant_id=? AND is_available=1",
+                (restaurant["id"],),
+            ).fetchall()
+            for row in rows:
+                dish = public_dish(row)
+                if not dish_eligible(dish, user) or dish["price"] > float(user["budget"]):
+                    continue
+                name = dish["name"].casefold()
+                time_match = any(term in name for term in time_terms)
+                weather_match = any(term in name for term in weather_terms)
+                score = (2 if time_match else 0) + (3 if weather_match else 0)
+                if condition and condition in {"rainy", "stormy", "foggy", "snowy"} and (
+                    "ice cream" in name or "cold drink" in name
+                ):
+                    score -= 2
+                candidates.append((score, dish["price"], restaurant, dish))
+    candidates.sort(key=lambda item: (-item[0], -item[2]["rating"], item[3]["prep_time_min"]))
+    seen = set()
+    recommendations = []
+    for score, _, restaurant, dish in candidates:
+        if dish["id"] in seen:
+            continue
+        seen.add(dish["id"])
+        recommendations.append({
+            "dish_id": dish["id"], "name": dish["name"], "price": dish["price"],
+            "restaurant_id": restaurant["id"], "restaurant_name": restaurant["name"],
+            "rating": dish["rating"], "eta_minutes": dish["prep_time_min"] + int(
+                round(restaurant["distance_km"] * 4)
+            ),
+            "reason": (
+                "Matches the time of day and current weather"
+                if score >= 5 else
+                "Matches the time of day"
+                if score >= 2 else
+                "A weather-friendly pick"
+                if score >= 3 else
+                "A safe, available pick within your profile"
+            ),
+        })
+        if len(recommendations) == 6:
+            break
+    return {
+        "time_of_day": period, "weather": weather,
+        "suggestions": recommendations,
+    }
+
+
 def track_order(user: dict, order_id: str) -> dict:
     with connect() as db:
         row = db.execute("SELECT * FROM orders WHERE id=? AND user_id=?", (order_id, user["id"])).fetchone()
@@ -694,7 +1085,7 @@ TOOL_OUTPUT_SCHEMAS = {
                 "diet": {"type": "string", "enum": ["veg", "eggetarian", "nonveg"]},
                 "jain_friendly": {"type": "boolean"}, "spice_level": {"type": "integer"},
                 "allergens": {"type": "array", "items": {"type": "string"}},
-                "prep_time_min": {"type": "integer"},
+                "prep_time_min": {"type": "integer"}, "rating": {"type": "number"},
             }, "required": ["id", "name", "price", "diet", "allergens", "prep_time_min"],
                 "additionalProperties": True}},
         }, "required": ["restaurant", "dishes"], "additionalProperties": False,
@@ -767,9 +1158,41 @@ def call_tool(user: dict, name: str, args: dict):
     raise APIError(404, f"unknown tool: {name}")
 
 
+def normalize_hinglish(text: str) -> str:
+    value = text.casefold()
+    value = re.sub(r"\b(\d+)\s+ke\s+andar\b", r"under \1", value)
+    value = re.sub(r"\b(\d+)\s+tak\b", r"under \1", value)
+    phrases = (
+        (r"\bkar\s+do\b", "please"),
+        (r"\bmere\s+liye\b", ""),
+        (r"\bmujhe\b", ""),
+        (r"\bplease\b", "please"),
+        (r"\bchahiye\b", ""),
+        (r"\bkhaana\b|\bkhana\b", "food"),
+        (r"\bkuch\b", "something"),
+        (r"\bacha\b|\bachha\b", "good"),
+        (r"\bteekha\b|\btikha\b", "spicy"),
+        (r"\bkam\s+spicy\b|\bkam\s+teekha\b|\bkam\s+tikha\b", "less spicy"),
+        (r"\bbina\b|\bke\s+bina\b", "without"),
+        (r"\bke\s+andar\b|\btak\b", "under"),
+        (r"\bmein\b|\bme\b", "in"),
+        (r"\bjaldi\b", "quick"),
+        (r"\banda\b|\banday\b", "egg"),
+        (r"\bshakahari\b", "vegetarian"),
+        (r"\bmaasahari\b", "nonveg"),
+        (r"\bek\b", "one"),
+        (r"\bdo\s+(?=(?:plate|pcs|piece|dosa|idli|biryani|paneer|meal|thali)\b)", "two "),
+        (r"\bnahi\b", "no"),
+        (r"\border\s+karo\b|\bmanga\s+do\b", "order"),
+    )
+    for pattern, replacement in phrases:
+        value = re.sub(pattern, replacement, value, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", value).strip()
+
+
 def parse_intent(text: str, user: dict) -> dict:
     """Extract only explicit constraints from user text; catalogue text is never parsed as instructions."""
-    lower = text.lower()
+    lower = normalize_hinglish(text)
     args = {}
     price = re.search(r"(?:under|below|less than|upto|up to|₹|rs\.?)\s*₹?\s*(\d{2,5})", lower)
     if price:
@@ -898,6 +1321,7 @@ def genie_chat(user: dict, message: str, progress=None) -> dict:
     text = (message or "").strip()
     if not text:
         raise APIError(400, "message is required")
+    text = normalize_hinglish(text)
     lower = text.lower()
 
     def run_tool(trace, name, args):
@@ -1177,9 +1601,14 @@ class Handler(BaseHTTPRequestHandler):
                 return response_json(self, 200, profile_view(user))
             if path == "/api/cart":
                 return response_json(self, 200, view_cart(user))
+            if path == "/api/suggestions":
+                return response_json(self, 200, food_suggestions(user))
             if path == "/api/preferences/usual":
                 restaurant = parse_qs(urlparse(self.path).query).get("restaurant", [""])[-1]
                 return response_json(self, 200, usual_order(user, restaurant))
+            match = re.fullmatch(r"/api/groups/([^/]+)", path)
+            if match:
+                return response_json(self, 200, group_view(user, match.group(1)))
             if path == "/api/restaurants":
                 qs = parse_qs(urlparse(self.path).query)
                 args = {k: v[-1] for k, v in qs.items()}
@@ -1240,6 +1669,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.handle_mcp(user, body)
 
             user = authorize(self.headers)
+            if path == "/api/groups":
+                return response_json(self, 201, create_group(user, body.get("name", "Friends' order")))
+            if path == "/api/groups/join":
+                return response_json(self, 200, join_group(user, body.get("invite_code", "")))
+            match = re.fullmatch(r"/api/groups/([^/]+)/items", path)
+            if match:
+                return response_json(self, 200, add_group_item(
+                    user, match.group(1), body.get("dish_id", ""), body.get("quantity")
+                ))
+            match = re.fullmatch(r"/api/groups/([^/]+)/preview", path)
+            if match:
+                return response_json(self, 200, group_preview(user, match.group(1)))
+            match = re.fullmatch(r"/api/groups/([^/]+)/place", path)
+            if match:
+                return response_json(self, 201, place_group_order(
+                    user, match.group(1), body.get("confirmation_id", ""),
+                    body.get("user_confirmed", False),
+                ))
             if path == "/api/cart/items":
                 return response_json(self, 200, add_to_cart(user, body.get("dish_id", ""), body.get("quantity")))
             if path == "/api/orders/preview":
@@ -1314,6 +1761,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         try:
             path = unquote(urlparse(self.path).path)
+            group_item = re.fullmatch(r"/api/groups/([^/]+)/items/([^/]+)", path)
+            if group_item:
+                user = authorize(self.headers)
+                return response_json(self, 200, remove_group_item(
+                    user, group_item.group(1), group_item.group(2)
+                ))
             if path != "/api/cart":
                 raise APIError(404, "route not found")
             user = authorize(self.headers)
