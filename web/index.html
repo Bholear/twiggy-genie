@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Twiggy Genie</title>
+    <link rel="stylesheet" href="/web/style.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/">twiggy<span>genie</span></a>
+      <div class="top-actions">
+        <span id="profile-label" class="profile-label">Demo profile</span>
+        <button id="profile-toggle" class="quiet-button" type="button">Profile</button>
+        <button id="logout" class="quiet-button hidden" type="button">Sign out</button>
+      </div>
+    </header>
+    <main class="layout">
+      <section class="conversation">
+        <div class="intro">
+          <div class="eyebrow">YOUR FOOD, YOUR RULES</div>
+          <h1>What sounds good?</h1>
+          <p>Tell Genie what you’re craving. Your diet and allergens are checked before anything reaches your cart.</p>
+        </div>
+        <div id="messages" class="messages" aria-live="polite"></div>
+        <form id="chat-form" class="composer">
+          <label class="sr-only" for="message">Message Genie</label>
+          <input id="message" autocomplete="off" placeholder="Try “spicy vegetarian under ₹300, no peanuts”">
+          <button id="send" type="submit" aria-label="Send message">Send <span aria-hidden="true">↗</span></button>
+        </form>
+        <p class="safety-note">Genie always shows your cart and waits for your approval before ordering.</p>
+      </section>
+      <aside class="cart-panel">
+        <div class="panel-heading">
+          <div>
+            <div class="eyebrow">YOUR ORDER</div>
+            <h2>Cart preview</h2>
+          </div>
+          <span id="cart-count" class="count">0</span>
+        </div>
+        <div id="cart-items" class="cart-items empty-state">Your cart is waiting for something delicious.</div>
+        <div id="cart-total" class="cart-total hidden"><span>Total</span><strong>₹0</strong></div>
+        <div id="confirmation" class="confirmation hidden">
+          <p id="confirmation-note"></p>
+          <button id="confirm-order" type="button">Yes, place my order</button>
+        </div>
+        <div id="trace" class="trace">
+          <div class="trace-title">TOOL ACTIVITY</div>
+          <p>Tool calls will appear here as Genie searches and updates your cart.</p>
+        </div>
+        <details class="account">
+          <summary>Sign in or create an account</summary>
+          <form id="account-form">
+            <label>Email<input name="email" type="email" required></label>
+            <label>Password<input name="password" type="password" minlength="8" required></label>
+            <div class="account-actions">
+              <button type="button" id="signup">Create account</button>
+              <button type="button" id="login" class="secondary">Sign in</button>
+            </div>
+          </form>
+        </details>
+      </aside>
+    </main>
+    <dialog id="profile-dialog">
+      <form id="profile-form" method="dialog">
+        <div class="panel-heading">
+          <div><div class="eyebrow">PERSONALIZE GENIE</div><h2>Your profile</h2></div>
+          <button class="icon-button" value="cancel" aria-label="Close">×</button>
+        </div>
+        <label>Diet
+          <select name="diet">
+            <option value="veg">Vegetarian</option>
+            <option value="jain">Jain</option>
+            <option value="eggetarian">Eggetarian</option>
+            <option value="nonveg">Non-vegetarian</option>
+          </select>
+        </label>
+        <label>Allergens <span class="hint">Comma separated</span>
+          <input name="allergens" placeholder="peanuts, dairy">
+        </label>
+        <label>City<input name="city" value="Bengaluru" required></label>
+        <label>Default budget (₹)<input name="budget" type="number" min="1" value="500" required></label>
+        <label>Delivery address<input name="address" placeholder="Add your address"></label>
+        <button class="primary-button" type="submit">Save profile</button>
+      </form>
+    </dialog>
+    <script src="/web/app.js" defer></script>
+  </body>
+</html>

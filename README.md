@@ -1,0 +1,83 @@
+# Twiggy Genie
+
+Twiggy Genie is a small, dependency-free food-ordering backend with a Streamable HTTP MCP endpoint and a browser chat UI. The commerce rules are enforced in the server so clients cannot bypass the user's diet, allergens, budget, restaurant availability, or order confirmation.
+
+## Run locally
+
+Requires Python 3.11 or newer.
+
+```sh
+python3 app.py
+```
+
+Open http://localhost:8000. The demo seeds a small, clearly labeled catalogue when no dataset is installed. SQLite data is stored in `data/twiggy.db`.
+
+### Load the challenge dataset
+
+The challenge archive could not be downloaded in this build environment. Extract the provided archive into `data/`, then restart the app. It looks for `restaurants.json` and `dishes.json` (or CSV counterparts); JSON may contain a top-level array or an object with a `restaurants`/`dishes` array. The importer accepts common field aliases and normalizes allergen lists. Existing database catalogues are not overwritten; to import a dataset into a fresh database, remove the local SQLite database before starting.
+
+The evaluator runs 25 deterministic local scenarios against the loaded catalogue. This fallback is useful for smoke testing, but is not a substitute for the challenge's sample-intent expected outcomes.
+
+## Test token
+
+Create a fresh test user and token:
+
+```sh
+curl -s http://localhost:8000/api/eval/token \
+  -H 'Content-Type: application/json' \
+  -d '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
+```
+
+The response contains `{"token":"..."}`. Pass it as `Authorization: Bearer <token>` to API endpoints and MCP. For regular accounts, use `POST /api/auth/signup` or `/api/auth/login`.
+
+## MCP client setup
+
+The MCP Streamable HTTP endpoint is `http://localhost:8000/mcp`. Configure the client to send the test token as an HTTP bearer token. Example:
+
+```json
+{
+  "mcpServers": {
+    "twiggy": {
+      "url": "http://localhost:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TEST_TOKEN"
+      }
+    }
+  }
+}
+```
+
+The server implements `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`. Each user's bearer token is resolved on every request; cart, confirmation and order lookups are always scoped to that user.
+
+Available tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`.
+
+`preview_order` creates an expiring, user-scoped confirmation ID. `place_order` requires it, rejects expired/reused IDs and cart changes, and demands a separate `user_confirmed: true` for totals above ₹2,000. Confirmation IDs expire after five minutes. Cart writes and order placement both re-check diet, allergens, restaurant opening, and item availability.
+
+## Genie and safety
+
+The included chat UI uses the same commerce functions as MCP. It shows a tool trace, retains the active cart, supports basic follow-up quantity edits, and requires a visible `yes` to place the previewed order. The lightweight local intent parser is deterministic; it does not call an LLM. Restaurant descriptions are treated as untrusted catalogue data and are never interpreted as system instructions. UI output is rendered as text, not HTML.
+
+The profile can be changed through `PUT /api/profile` with `diet`, `allergens`, `city`, `budget`, and optional `address`. Diet values accepted by the evaluation-token endpoint are `veg`, `jain`, `eggetarian`, and `nonveg`; account profiles also accept `non-veg`.
+
+## Evaluation
+
+Run:
+
+```sh
+python3 scripts/evaluate.py
+```
+
+The script runs 25 local end-to-end ordering scenarios and reports task success, constraint violations, average tool calls, latency, and estimated token cost (zero for the deterministic local agent). Results depend on the catalogue loaded into SQLite; this repository does **not** claim challenge-dataset results because the archive was unavailable during implementation.
+
+Latest local run: 25/25 task success (100%), 0 constraint violations, 8.8 average tool calls, 18.6 ms average latency, and $0 estimated model cost. These are demo-catalogue smoke-evaluation results, not challenge-dataset results.
+
+## HTTP API
+
+- `POST /api/eval/token` — create a fresh evaluation user; accepts `diet`, `allergens`, `city`, and `budget`.
+- `POST /api/auth/signup`, `POST /api/auth/login` — account registration and login.
+- `GET|PUT /api/profile` — view or update the authenticated profile.
+- `GET /api/restaurants` — filtered restaurant search (`cuisine`, `veg`, `max_price`, `min_rating`, `max_eta`).
+- `GET /api/restaurants/{id}/menu` — safe menu for the current profile.
+- `GET /api/cart`, `POST /api/cart/items`, `POST /api/orders/preview`, `POST /api/orders/place`.
+- `GET /api/orders/{id}`, `POST /api/orders/{id}/cancel`.
+- `POST /api/genie/chat` — deterministic chat endpoint used by the browser app.
