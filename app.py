@@ -1041,6 +1041,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "TwiggyGenie/1.0"
     protocol_version = "HTTP/1.1"
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
     def log_message(self, fmt, *args):
         print("%s - %s" % (self.address_string(), fmt % args))
 
