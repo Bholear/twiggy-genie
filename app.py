@@ -1061,6 +1061,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             path = unquote(urlparse(self.path).path)
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if path == "/api/health":
                 return response_json(self, 200, {"ok": True})
             if path == "/" or path.startswith("/web/"):
@@ -1289,6 +1294,8 @@ class Handler(BaseHTTPRequestHandler):
         if WEB_DIR.resolve() not in target.parents and target != WEB_DIR.resolve():
             raise APIError(404, "file not found")
         if not target.is_file():
+            if path == "/":
+                raise APIError(500, f"Web app entrypoint not found at {target}; run the server from a complete repository checkout")
             raise APIError(404, "file not found")
         content_type = "text/html; charset=utf-8" if target.suffix == ".html" else (
             "text/css; charset=utf-8" if target.suffix == ".css" else "text/javascript; charset=utf-8"

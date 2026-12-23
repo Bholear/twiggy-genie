@@ -189,6 +189,9 @@ class CommerceTests(unittest.TestCase):
             page = response.read().decode()
         self.assertIn("Twiggy Genie", page)
 
+        with urllib.request.urlopen(f"{self.base_url}/favicon.ico") as response:
+            self.assertEqual(response.status, 204)
+
     def test_challenge_dataset_import_preserves_ids_and_diet_types(self):
         previous = app.DATA_DIR
         previous_db = app.DB_PATH
