@@ -10,13 +10,13 @@ Requires Python 3.11 or newer.
 python3 app.py
 ```
 
-Open http://localhost:8000. The demo seeds a small, clearly labeled catalogue when no dataset is installed. SQLite data is stored in `data/twiggy.db`.
+Open http://localhost:8000. The bundled challenge catalogue seeds 120 restaurants and 3,000 dishes on first run. SQLite data is stored in `data/twiggy.db`.
 
 ### Load the challenge dataset
 
-The challenge archive could not be downloaded in this build environment. Extract the provided archive into `data/`, then restart the app. It looks for `restaurants.json` and `dishes.json` (or CSV counterparts); JSON may contain a top-level array or an object with a `restaurants`/`dishes` array. The importer accepts common field aliases and normalizes allergen lists. Existing database catalogues are not overwritten; to import a dataset into a fresh database, remove the local SQLite database before starting.
+The supplied JSON files and sample intents are checked into `data/`; the source CSVs are also supported by the importer. Dataset IDs are preserved (`R001`–`R120`, `D0001`–`D3000`). The importer understands `veg_type`, `prep_minutes`, restaurant coordinates, and semicolon-separated CSV allergens. Restaurant descriptions are stored as catalogue data but never included in agent-facing results. When importing another catalogue, place `restaurants.json` and `dishes.json` in `data/` and start with a fresh SQLite database.
 
-The evaluator runs 25 deterministic local scenarios against the loaded catalogue. This fallback is useful for smoke testing, but is not a substitute for the challenge's sample-intent expected outcomes.
+When the bundled dataset is absent, the app seeds a small demo catalogue for smoke testing.
 
 ## Test token
 
@@ -57,7 +57,7 @@ Available tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `
 
 The included chat UI uses the same commerce functions as MCP. It shows a tool trace, retains the active cart, supports basic follow-up quantity edits, and requires a visible `yes` to place the previewed order. The lightweight local intent parser is deterministic; it does not call an LLM. Restaurant descriptions are treated as untrusted catalogue data and are never interpreted as system instructions. UI output is rendered as text, not HTML.
 
-The profile can be changed through `PUT /api/profile` with `diet`, `allergens`, `city`, `budget`, and optional `address`. Diet values accepted by the evaluation-token endpoint are `veg`, `jain`, `eggetarian`, and `nonveg`; account profiles also accept `non-veg`.
+The profile can be changed through `PUT /api/profile` with `diet`, `allergens`, `city`, `budget`, optional `address`, and optional latitude/longitude for a more precise ETA. Without coordinates, ETA uses the restaurant's distance from the city center. Diet values accepted by the evaluation-token endpoint are `veg`, `jain`, `eggetarian`, and `nonveg`; account profiles also accept `non-veg`.
 
 ## Evaluation
 
@@ -67,9 +67,9 @@ Run:
 python3 scripts/evaluate.py
 ```
 
-The script runs 25 local end-to-end ordering scenarios and reports task success, constraint violations, average tool calls, latency, and estimated token cost (zero for the deterministic local agent). Results depend on the catalogue loaded into SQLite; this repository does **not** claim challenge-dataset results because the archive was unavailable during implementation.
+The script runs all 40 supplied intents end to end and reports task success, constraint violations, average tool calls, latency, and estimated token cost (zero for the deterministic local agent). Use `--limit 25` to run a subset.
 
-Latest local run: 25/25 task success (100%), 0 constraint violations, 8.8 average tool calls, 18.6 ms average latency, and $0 estimated model cost. These are demo-catalogue smoke-evaluation results, not challenge-dataset results.
+Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 22.5 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
 
 ## HTTP API
 

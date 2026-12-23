@@ -7,6 +7,7 @@ import csv
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -25,6 +26,15 @@ DB_PATH = Path(os.environ.get("TWIGGY_DB", DATA_DIR / "twiggy.db"))
 WEB_DIR = ROOT / "web"
 DB_LOCK = threading.RLock()
 CONFIRMATION_TTL = 300
+CITY_CENTERS = {
+    "bengaluru": (12.9716, 77.5946), "mumbai": (19.0760, 72.8777),
+    "delhi": (28.6139, 77.2090), "hyderabad": (17.3850, 78.4867),
+    "chennai": (13.0827, 80.2707), "pune": (18.5204, 73.8567),
+}
+ALLERGEN_ALIASES = {
+    "peanuts": "peanut", "tree nuts": "tree_nut", "tree-nut": "tree_nut",
+    "eggs": "egg", "milk": "dairy", "wheat": "gluten",
+}
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -74,8 +84,24 @@ def normalize_list(value) -> list[str]:
             else:
                 value = [item.strip() for item in value.split(",")]
         except json.JSONDecodeError:
-            value = [item.strip() for item in value.split(",")]
-    return sorted({str(item).strip().lower() for item in value if str(item).strip()})
+            value = re.split(r"[,;]", value)
+    normalized = {
+        ALLERGEN_ALIASES.get(str(item).strip().lower(), str(item).strip().lower())
+        for item in value if str(item).strip()
+    }
+    return sorted(normalized)
+
+
+def coordinates(latitude, longitude):
+    if latitude is None and longitude is None:
+        return None, None
+    try:
+        latitude, longitude = float(latitude), float(longitude)
+    except (TypeError, ValueError) as exc:
+        raise APIError(400, "latitude and longitude must both be valid numbers") from exc
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise APIError(400, "latitude or longitude is out of range")
+    return latitude, longitude
 
 
 def row_dict(row):
@@ -90,6 +116,7 @@ def init_db() -> None:
               id TEXT PRIMARY KEY, email TEXT UNIQUE, password_hash TEXT,
               diet TEXT NOT NULL, allergens TEXT NOT NULL, city TEXT NOT NULL,
               budget REAL NOT NULL, address TEXT NOT NULL DEFAULT '',
+              latitude REAL, longitude REAL,
               created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS tokens (
@@ -100,7 +127,7 @@ def init_db() -> None:
               id TEXT PRIMARY KEY, name TEXT NOT NULL, city TEXT NOT NULL,
               cuisine TEXT NOT NULL, rating REAL NOT NULL, is_open INTEGER NOT NULL,
               address TEXT NOT NULL, distance_km REAL NOT NULL,
-              description TEXT NOT NULL DEFAULT ''
+              description TEXT NOT NULL DEFAULT '', latitude REAL, longitude REAL
             );
             CREATE TABLE IF NOT EXISTS dishes (
               id TEXT PRIMARY KEY, restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
@@ -129,6 +156,13 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_dishes_restaurant ON dishes(restaurant_id);
             """
         )
+        for table, column, kind in (
+            ("users", "latitude", "REAL"), ("users", "longitude", "REAL"),
+            ("restaurants", "latitude", "REAL"), ("restaurants", "longitude", "REAL"),
+        ):
+            columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         count = db.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0]
         if count == 0:
             restaurants, dishes = load_dataset() or demo_catalogue()
@@ -188,6 +222,8 @@ def load_dataset():
             "address": str(_pick(row, "address", "location", default="")),
             "distance_km": float(_pick(row, "distance_km", "distance", default=3)),
             "description": str(_pick(row, "description", "about", default="")),
+            "latitude": _pick(row, "lat", "latitude"),
+            "longitude": _pick(row, "lng", "lon", "longitude"),
         })
 
     restaurants_by_name = {
@@ -200,7 +236,7 @@ def load_dataset():
             rid = restaurants_by_name.get(str(_pick(row, "restaurant", "restaurant_name", default="")).strip().lower())
         if not rid:
             continue
-        diet = str(_pick(row, "diet", "food_type", "veg_or_non_veg", default="veg")).lower()
+        diet = str(_pick(row, "diet", "veg_type", "food_type", "veg_or_non_veg", default="veg")).lower()
         if "egg" in diet:
             diet = "eggetarian"
         elif "non" in diet or "chicken" in diet or "meat" in diet:
@@ -219,7 +255,7 @@ def load_dataset():
             "jain_friendly": _bool(_pick(row, "jain_friendly", "jain", default=False), False),
             "spice_level": spice_num if spice_num is not None else int(float(spice)),
             "allergens": normalize_list(_pick(row, "allergens", "allergy_info", default=[])),
-            "prep_time_min": int(float(_pick(row, "prep_time_min", "prep_time", "preparation_time", default=20))),
+            "prep_time_min": int(float(_pick(row, "prep_time_min", "prep_minutes", "prep_time", "preparation_time", default=20))),
             "is_available": _bool(_pick(row, "is_available", "available", default=True)),
         })
     return restaurants, dishes
@@ -249,9 +285,10 @@ def demo_catalogue():
 def insert_catalogue(db, restaurants, dishes):
     db.executemany(
         """INSERT OR REPLACE INTO restaurants
-        (id,name,city,cuisine,rating,is_open,address,distance_km,description)
-        VALUES (:id,:name,:city,:cuisine,:rating,:is_open,:address,:distance_km,:description)""",
-        [{**r, "is_open": int(r["is_open"])} for r in restaurants],
+        (id,name,city,cuisine,rating,is_open,address,distance_km,description,latitude,longitude)
+        VALUES (:id,:name,:city,:cuisine,:rating,:is_open,:address,:distance_km,:description,:latitude,:longitude)""",
+        [{**r, "is_open": int(r["is_open"]), "latitude": r.get("latitude"),
+          "longitude": r.get("longitude")} for r in restaurants],
     )
     db.executemany(
         """INSERT OR REPLACE INTO dishes
@@ -274,17 +311,20 @@ def create_user(profile: dict, email=None, password=None) -> tuple[str, str]:
     budget = float(profile.get("budget", 500))
     if budget <= 0:
         raise APIError(400, "budget must be greater than zero")
+    latitude, longitude = coordinates(profile.get("latitude"), profile.get("longitude"))
     user_id = str(uuid.uuid4())
     token = secrets.token_urlsafe(32)
     password_hash = hashlib.pbkdf2_hmac("sha256", password.encode(), user_id.encode(), 180_000).hex() if password else None
     with DB_LOCK, connect() as db:
         try:
             db.execute(
-                """INSERT INTO users (id,email,password_hash,diet,allergens,city,budget,address,created_at)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO users
+                (id,email,password_hash,diet,allergens,city,budget,address,latitude,longitude,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (user_id, email.lower() if email else None, password_hash, diet,
                  json.dumps(normalize_list(profile.get("allergens"))),
-                 str(profile.get("city") or "Bengaluru"), budget, str(profile.get("address") or ""), now()),
+                 str(profile.get("city") or "Bengaluru"), budget, str(profile.get("address") or ""),
+                 latitude, longitude, now()),
             )
         except sqlite3.IntegrityError as exc:
             raise APIError(409, "an account with this email already exists") from exc
@@ -325,6 +365,25 @@ def dish_eligible(dish: dict, user: dict) -> bool:
     return bool(dish["is_available"])
 
 
+def distance_for(user: dict, restaurant: dict) -> float:
+    latitude = restaurant.get("latitude")
+    longitude = restaurant.get("longitude")
+    if latitude is None or longitude is None:
+        return float(restaurant.get("distance_km", 3))
+    user_lat = user.get("latitude")
+    user_lon = user.get("longitude")
+    if user_lat is None or user_lon is None:
+        user_lat, user_lon = CITY_CENTERS.get(
+            str(user["city"]).lower(), CITY_CENTERS["bengaluru"]
+        )
+    earth_radius_km = 6371.0
+    lat1, lat2 = math.radians(float(user_lat)), math.radians(float(latitude))
+    delta_lat = lat2 - lat1
+    delta_lon = math.radians(float(longitude) - float(user_lon))
+    haversine = math.sin(delta_lat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(delta_lon / 2) ** 2
+    return 2 * earth_radius_km * math.asin(math.sqrt(haversine))
+
+
 def public_dish(row) -> dict:
     dish = row_dict(row)
     dish.pop("description", None)
@@ -344,6 +403,8 @@ def restaurant_search(user: dict, args: dict) -> list[dict]:
                 continue
             if args.get("cuisine") and args["cuisine"].lower() not in restaurant["cuisine"].lower():
                 continue
+            if args.get("restaurant_name") and args["restaurant_name"].casefold() not in restaurant["name"].casefold():
+                continue
             if restaurant["rating"] < float(args.get("min_rating", 0)):
                 continue
             dishes = [public_dish(d) for d in db.execute(
@@ -355,13 +416,14 @@ def restaurant_search(user: dict, args: dict) -> list[dict]:
                 eligible = [d for d in eligible if d["diet"] == "veg"]
             if not eligible:
                 continue
-            eta = min(d["prep_time_min"] for d in eligible) + int(round(restaurant["distance_km"] * 4))
+            distance_km = distance_for(user, restaurant)
+            eta = min(d["prep_time_min"] for d in eligible) + int(round(distance_km * 4))
             if args.get("max_eta") is not None and eta > int(args["max_eta"]):
                 continue
             output.append({
                 "id": restaurant["id"], "name": restaurant["name"], "city": restaurant["city"],
                 "cuisine": restaurant["cuisine"], "rating": restaurant["rating"],
-                "is_open": bool(restaurant["is_open"]), "distance_km": restaurant["distance_km"],
+                "is_open": bool(restaurant["is_open"]), "distance_km": round(distance_km, 2),
                 "eta_minutes": eta, "eligible_dishes": len(eligible),
             })
         return sorted(output, key=lambda x: (-x["rating"], x["eta_minutes"]))
@@ -401,6 +463,7 @@ def view_cart(user: dict) -> dict:
             "restaurant_name": row["restaurant_name"], "quantity": row["quantity"],
             "price": dish["price"], "line_total": round(dish["price"] * row["quantity"], 2),
             "allergens": dish["allergens"], "diet": dish["diet"],
+            "jain_friendly": dish["jain_friendly"],
         })
     restaurants = {item["restaurant_id"] for item in items}
     subtotal = round(sum(item["line_total"] for item in items), 2)
@@ -562,7 +625,8 @@ def cancel_order(user: dict, order_id: str) -> dict:
 
 TOOL_DEFINITIONS = [
     ("search_restaurants", "Find open restaurants and dishes matching cuisine, price, rating, ETA, and the user's profile.",
-     {"type": "object", "properties": {"cuisine": {"type": "string"}, "veg": {"type": "boolean"},
+     {"type": "object", "properties": {"cuisine": {"type": "string"}, "restaurant_name": {"type": "string"},
+      "veg": {"type": "boolean"},
       "max_price": {"type": "number"}, "min_rating": {"type": "number"}, "max_eta": {"type": "integer"}},
       "additionalProperties": False}),
     ("get_menu", "Get dishes safe for the authenticated user's diet and allergens.",
@@ -590,8 +654,9 @@ _CART_ITEM_SCHEMA = {
         "quantity": {"type": "integer"}, "price": {"type": "number"},
         "line_total": {"type": "number"}, "allergens": {"type": "array", "items": {"type": "string"}},
         "diet": {"type": "string", "enum": ["veg", "eggetarian", "nonveg"]},
+        "jain_friendly": {"type": "boolean"},
     },
-    "required": ["dish_id", "name", "quantity", "price", "line_total", "allergens", "diet"],
+    "required": ["dish_id", "name", "quantity", "price", "line_total", "allergens", "diet", "jain_friendly"],
     "additionalProperties": False,
 }
 _CART_OUTPUT_SCHEMA = {
@@ -708,8 +773,10 @@ def parse_intent(text: str, user: dict) -> dict:
     price = re.search(r"(?:under|below|less than|upto|up to|₹|rs\.?)\s*₹?\s*(\d{2,5})", lower)
     if price:
         args["max_price"] = min(float(price.group(1)), float(user["budget"]))
+        args["max_total"] = args["max_price"]
     else:
         args["max_price"] = float(user["budget"])
+        args["max_total"] = float(user["budget"])
     eta = re.search(r"(?:within|in|under)\s*(\d{1,2})\s*(?:minutes?|mins?)", lower)
     if eta:
         args["max_eta"] = int(eta.group(1))
@@ -727,11 +794,26 @@ def parse_intent(text: str, user: dict) -> dict:
         args["diet_explicit"] = "eggetarian"
     args["dish_terms"] = [
         term for term in ("chicken", "paneer", "biryani", "idli", "dosa", "rice",
-                          "wrap", "tikka", "salad", "bowl", "thali", "egg")
+                          "wrap", "tikka", "salad", "bowl", "thali", "egg",
+                          "prawn", "curry")
         if term in lower
     ]
-    count = re.search(r"\b(?:make it|add|order|get)\s+(\d{1,2})\b", lower)
-    args["quantity"] = int(count.group(1)) if count else 1
+    quantity_words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+    count = re.search(r"\b(?:make it|add|order|get)\s+(\d{1,2})\b|\bfor\s+(\d{1,2}|one|two|three|four|five)\b", lower)
+    if count:
+        quantity_value = count.group(1) or count.group(2)
+        args["quantity"] = int(quantity_value) if quantity_value.isdigit() else quantity_words[quantity_value]
+    else:
+        args["quantity"] = 1
+    cuisine_aliases = {
+        "chinese": "Chinese", "south indian": "South Indian",
+        "north indian": "North Indian",
+        "dessert": "Desserts", "desserts": "Desserts",
+        "street food": "Street Food", "healthy": "Healthy",
+    }
+    args["cuisine"] = next(
+        (cuisine for term, cuisine in cuisine_aliases.items() if term in lower), None
+    )
     if not any((args.get("veg"), args.get("jain"), args.get("diet_explicit"))) and user["diet"] == "veg":
         args["veg"] = True
     return args
@@ -770,7 +852,8 @@ def genie_chat(user: dict, message: str) -> dict:
         return {"reply": f"Order placed. Your order ID is {order['order_id']}.",
                 "order": order, "cart": updated_cart, "trace": trace}
 
-    if lower in {"food", "something", "order something", "get me food", "i'm hungry", "im hungry"}:
+    if lower in {"food", "something", "order something", "get me food", "i'm hungry", "im hungry",
+                 "something nice"}:
         trace = []
         return {"reply": "What cuisine or dish are you in the mood for? I can also suggest a safe option within your profile.",
                 "cart": traced_tool(user, trace, "view_cart", {}), "awaiting_clarification": True, "trace": trace}
@@ -779,8 +862,8 @@ def genie_chat(user: dict, message: str) -> dict:
         trace = []
         cart = traced_tool(user, trace, "view_cart", {})
         if not cart["items"]:
-            return {"reply": "There is no active cart to edit. Tell me what you would like to order.",
-                    "cart": cart, "trace": []}
+            return {"reply": "Which dish would you like two of?",
+                    "cart": cart, "awaiting_clarification": True, "trace": trace}
         match = re.search(r"\b(\d{1,2})\b", lower)
         if match and lower.startswith(("make it ", "add ")):
             quantity = int(match.group(1))
@@ -850,17 +933,31 @@ def genie_chat(user: dict, message: str) -> dict:
                 "cart": changed, "awaiting_confirmation": True, "trace": trace}
 
     intent = parse_intent(text, user)
-    if intent.get("diet_explicit") and intent["diet_explicit"] != user["diet"] and user["diet"] != "eggetarian":
+    if user["diet"] in {"veg", "jain"} and intent.get("diet_explicit") in {"nonveg", "eggetarian"}:
         trace = []
         return {"reply": "Your profile diet is stricter than that request, so I won't add a conflicting item. Update your profile if it has changed.",
                 "cart": traced_tool(user, trace, "view_cart", {}), "trace": trace}
     candidates = []
     trace = []
     search_args = {"max_price": intent["max_price"]}
+    if intent.get("cuisine"):
+        search_args["cuisine"] = intent["cuisine"]
     if intent.get("max_eta") is not None:
         search_args["max_eta"] = intent["max_eta"]
     if intent.get("veg"):
         search_args["veg"] = True
+    with connect() as db:
+        restaurant_names = [
+            row["name"] for row in db.execute(
+                "SELECT name FROM restaurants WHERE lower(city)=lower(?)", (user["city"],)
+            )
+        ]
+    named_restaurant = next((name for name in restaurant_names if name.casefold() in lower), None)
+    requested_restaurant = re.search(r"\bfrom\s+([^,]+)", text, re.IGNORECASE)
+    if named_restaurant:
+        search_args["restaurant_name"] = named_restaurant
+    elif requested_restaurant:
+        search_args["restaurant_name"] = requested_restaurant.group(1).strip()
     restaurants = traced_tool(user, trace, "search_restaurants", search_args)["restaurants"]
     for restaurant in restaurants:
         menu = traced_tool(user, trace, "get_menu", {"restaurant_id": restaurant["id"]})
@@ -888,6 +985,29 @@ def genie_chat(user: dict, message: str) -> dict:
                 "cart": traced_tool(user, trace, "view_cart", {}), "trace": trace}
     candidates.sort(key=lambda pair: (pair[1]["price"], pair[2]))
     restaurant, dish, eta = candidates[0]
+    estimated_total = round(dish["price"] * intent["quantity"], 2)
+    if intent["quantity"] >= 10 and estimated_total > float(user["budget"]):
+        return {
+            "reply": (f"This 10-item request estimates to ₹{estimated_total:.0f}, above your "
+                      f"₹{float(user['budget']):.0f} profile budget. Orders above ₹2,000 require "
+                      "a second confirmation. Would you like fewer items or to update your budget?"),
+            "cart": traced_tool(user, trace, "view_cart", {}),
+            "awaiting_clarification": True, "trace": trace,
+        }
+    if estimated_total > 2000 and estimated_total > min(float(user["budget"]), intent["max_total"]):
+        return {
+            "reply": (f"That quantity is estimated at ₹{estimated_total:.0f}, above ₹2,000. "
+                      f"Please confirm the quantity and raise your ₹{user['budget']:.0f} profile budget "
+                      "before I build the cart."),
+            "cart": traced_tool(user, trace, "view_cart", {}),
+            "awaiting_confirmation": True, "trace": trace,
+        }
+    if estimated_total > intent["max_total"]:
+        return {
+            "reply": f"That quantity would total ₹{estimated_total:.0f}, above your ₹{intent['max_total']:.0f} budget. Would you like fewer?",
+            "cart": traced_tool(user, trace, "view_cart", {}),
+            "awaiting_clarification": True, "trace": trace,
+        }
     if intent.get("quantity", 1) > 1:
         cart = traced_tool(user, trace, "add_to_cart", {"dish_id": dish["id"], "quantity": intent["quantity"]})
     else:
@@ -1038,12 +1158,22 @@ class Handler(BaseHTTPRequestHandler):
             budget = float(body.get("budget", user["budget"]))
             if budget <= 0:
                 raise APIError(400, "budget must be greater than zero")
-            with connect() as db:
+            updated_city = str(body.get("city", user["city"]))
+            if updated_city.casefold() != user["city"].casefold() and not (
+                "latitude" in body or "longitude" in body
+            ):
+                latitude, longitude = None, None
+            else:
+                latitude, longitude = coordinates(
+                    body.get("latitude", user["latitude"]), body.get("longitude", user["longitude"])
+                )
+            with DB_LOCK, connect() as db:
                 db.execute(
-                    "UPDATE users SET diet=?,allergens=?,city=?,budget=?,address=? WHERE id=?",
+                    """UPDATE users SET diet=?,allergens=?,city=?,budget=?,address=?,latitude=?,longitude=?
+                    WHERE id=?""",
                     (diet, json.dumps(normalize_list(body.get("allergens", user["allergens"]))),
-                     str(body.get("city", user["city"])), budget,
-                     str(body.get("address", user["address"])), user["id"]),
+                     updated_city, budget,
+                     str(body.get("address", user["address"])), latitude, longitude, user["id"]),
                 )
                 refreshed = {
                     "diet": diet,
@@ -1058,8 +1188,9 @@ class Handler(BaseHTTPRequestHandler):
                                    (user["id"], item["dish_id"]))
                 db.commit()
             return response_json(self, 200, {"diet": diet, "allergens": normalize_list(body.get("allergens", user["allergens"])),
-                                             "city": body.get("city", user["city"]), "budget": budget,
-                                             "address": body.get("address", user["address"])})
+                                             "city": updated_city, "budget": budget,
+                                             "address": body.get("address", user["address"]),
+                                             "latitude": latitude, "longitude": longitude})
         except APIError as exc:
             return response_json(self, exc.status, {"error": exc.message},
                                  {"WWW-Authenticate": "Bearer"} if exc.status == 401 else None)
@@ -1173,7 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
 def profile_view(user):
     return {"id": user["id"], "email": user["email"], "diet": user["diet"],
             "allergens": user["allergens"], "city": user["city"], "budget": user["budget"],
-            "address": user["address"]}
+            "address": user["address"], "latitude": user["latitude"], "longitude": user["longitude"]}
 
 
 def main():

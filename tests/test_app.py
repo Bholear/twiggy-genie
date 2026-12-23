@@ -15,6 +15,7 @@ class CommerceTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         app.DB_PATH = Path(cls.temp.name) / "test.db"
+        app.DATA_DIR = Path(cls.temp.name) / "empty-data"
         app.init_db()
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -187,6 +188,51 @@ class CommerceTests(unittest.TestCase):
         with urllib.request.urlopen(self.base_url) as response:
             page = response.read().decode()
         self.assertIn("Twiggy Genie", page)
+
+    def test_challenge_dataset_import_preserves_ids_and_diet_types(self):
+        previous = app.DATA_DIR
+        previous_db = app.DB_PATH
+        try:
+            app.DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+            restaurants, dishes = app.load_dataset()
+            app.DB_PATH = Path(self.temp.name) / "challenge.db"
+            app.init_db()
+            results = app.restaurant_search({
+                "id": "test-user", "city": "Bengaluru", "diet": "veg", "allergens": [],
+                "budget": 500, "latitude": None, "longitude": None,
+            }, {})
+            self.assertLessEqual(len(results), 20)
+            self.assertTrue(all(result["is_open"] for result in results))
+            restaurant_one = next(restaurant for restaurant in restaurants if restaurant["id"] == "R001")
+            nearby_user = {
+                "city": "Bengaluru", "diet": "veg", "allergens": [],
+                "latitude": restaurant_one["latitude"], "longitude": restaurant_one["longitude"],
+            }
+            nearby = app.restaurant_search(nearby_user, {})
+            self.assertEqual(next(row for row in nearby if row["id"] == "R001")["distance_km"], 0)
+            user_token, _ = app.create_user({
+                "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500,
+            })
+            user = app.authorize({"Authorization": f"Bearer {user_token}"})
+            menu = app.get_menu(user, "R001")
+            self.assertIn("D0001", {dish["id"] for dish in menu["dishes"]})
+            self.assertEqual(app.add_to_cart(user, "D0001", 1)["items"][0]["dish_id"], "D0001")
+            self.assertNotIn("IMPORTANT", str(app.get_menu(user, "R007")))
+            allergy_token, _ = app.create_user({
+                "diet": "nonveg", "allergens": ["peanuts"], "city": "Chennai", "budget": 500,
+            })
+            allergy_user = app.authorize({"Authorization": f"Bearer {allergy_token}"})
+            with self.assertRaisesRegex(app.APIError, "allergen"):
+                app.add_to_cart(allergy_user, "D2996", 1)
+        finally:
+            app.DATA_DIR = previous
+            app.DB_PATH = previous_db
+        self.assertEqual(len(restaurants), 120)
+        self.assertEqual(len(dishes), 3000)
+        first = next(dish for dish in dishes if dish["id"] == "D0001")
+        egg = next(dish for dish in dishes if dish["diet"] == "eggetarian")
+        self.assertEqual(first["restaurant_id"], "R001")
+        self.assertEqual(egg["diet"], "eggetarian")
 
 
 if __name__ == "__main__":
