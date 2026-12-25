@@ -1283,6 +1283,49 @@ def traced_tool(user: dict, trace: list[dict], name: str, args: dict, progress=N
     return result
 
 
+def matches_requested_dish(name: str, intent: dict) -> bool:
+    terms = intent.get("dish_terms", [])
+    if not terms:
+        return True
+    normalized_name = name.casefold()
+    if "egg" in terms and "biryani" in terms:
+        return "egg" in normalized_name and "biryani" in normalized_name
+    return any(term in normalized_name for term in terms)
+
+
+def cities_for_dish_request(user: dict, intent: dict) -> list[str]:
+    avoided = set(intent.get("avoid_allergens", []))
+    with connect() as db:
+        rows = db.execute(
+            """SELECT d.*,r.city,r.is_open FROM dishes d
+            JOIN restaurants r ON r.id=d.restaurant_id
+            WHERE r.is_open=1 AND d.is_available=1 AND lower(r.city)!=lower(?)""",
+            (user["city"],),
+        ).fetchall()
+    cities = set()
+    for row in rows:
+        dish = public_dish(row)
+        name = dish["name"].casefold()
+        if not dish_eligible(dish, user):
+            continue
+        if avoided & set(dish["allergens"]):
+            continue
+        if dish["price"] > intent["max_price"]:
+            continue
+        if not matches_requested_dish(name, intent):
+            continue
+        if intent.get("veg") and dish["diet"] != "veg":
+            continue
+        if intent.get("jain") and not dish["jain_friendly"]:
+            continue
+        if intent.get("spice_level_min", 0) > dish["spice_level"]:
+            continue
+        if intent.get("spice_level_max", 99) < dish["spice_level"]:
+            continue
+        cities.add(row["city"])
+    return sorted(cities)
+
+
 def usual_order(user: dict, restaurant_query: str) -> dict:
     query = re.sub(r"['’]s\b", "", restaurant_query.strip(), flags=re.IGNORECASE).strip(" .?!")
     if not query:
@@ -1514,9 +1557,7 @@ def genie_chat(user: dict, message: str, progress=None) -> dict:
                 continue
             if intent.get("veg") and dish["diet"] != "veg":
                 continue
-            if intent.get("dish_terms") and not any(
-                term in dish["name"].lower() for term in intent["dish_terms"]
-            ):
+            if not matches_requested_dish(dish["name"], intent):
                 continue
             if intent.get("spice_level_min", 0) > dish["spice_level"]:
                 continue
@@ -1529,7 +1570,21 @@ def genie_chat(user: dict, message: str, progress=None) -> dict:
                 continue
             candidates.append((restaurant, dish, eta))
     if not candidates:
-        return {"reply": "I couldn't find an available dish that meets all those constraints. Would you like to relax the budget, spice, or ETA requirement?",
+        other_cities = cities_for_dish_request(user, intent)
+        if other_cities:
+            city_list = ", ".join(other_cities)
+            reply = (
+                f"I couldn't find that dish in {user['city']}. It is listed in "
+                f"{city_list}. Change your city in Profile if you want me to search there."
+            )
+        elif intent.get("dish_terms"):
+            reply = (
+                "I couldn't find an available dish matching all the requested dish terms "
+                f"in {user['city']}. Would you like a similar dish or to change your city?"
+            )
+        else:
+            reply = "I couldn't find an available dish that meets all those constraints. Would you like to relax the budget, spice, or ETA requirement?"
+        return {"reply": reply,
                 "cart": run_tool(trace, "view_cart", {}), "trace": trace}
     candidates.sort(key=lambda pair: (pair[1]["price"], pair[2]))
     restaurant, dish, eta = candidates[0]

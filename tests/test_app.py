@@ -148,6 +148,36 @@ class CommerceTests(unittest.TestCase):
         self.assertNotIn("peanut", result["cart"]["items"][0]["allergens"])
         self.assertNotEqual(result["cart"]["items"][0]["dish_id"], "d-peanut-test")
 
+    def test_egg_biryani_search_requires_both_terms_and_reports_other_cities(self):
+        previous_data_dir = app.DATA_DIR
+        previous_db_path = app.DB_PATH
+        try:
+            app.DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+            app.DB_PATH = Path(self.temp.name) / "egg-biryani.db"
+            app.init_db()
+
+            token, _ = app.create_user({
+                "diet": "eggetarian", "allergens": [], "city": "Mumbai", "budget": 500,
+            })
+            user = app.authorize({"Authorization": f"Bearer {token}"})
+            result = app.genie_chat(user, "egg biryani")
+            self.assertTrue(result["awaiting_confirmation"])
+            self.assertIn("egg", result["cart"]["items"][0]["name"].casefold())
+            self.assertIn("biryani", result["cart"]["items"][0]["name"].casefold())
+            self.assertEqual(result["cart"]["items"][0]["diet"], "eggetarian")
+
+            bengaluru_token, _ = app.create_user({
+                "diet": "eggetarian", "allergens": [], "city": "Bengaluru", "budget": 500,
+            })
+            bengaluru_user = app.authorize({"Authorization": f"Bearer {bengaluru_token}"})
+            unavailable = app.genie_chat(bengaluru_user, "egg biryani")
+            self.assertFalse(unavailable["cart"]["items"])
+            self.assertIn("find that dish in Bengaluru", unavailable["reply"])
+            self.assertIn("Mumbai", unavailable["reply"])
+        finally:
+            app.DATA_DIR = previous_data_dir
+            app.DB_PATH = previous_db_path
+
     def test_group_order_invite_shared_cart_and_all_member_safety(self):
         group = app.create_group(self.user, "Team lunch")
         member_token, _ = app.create_user({

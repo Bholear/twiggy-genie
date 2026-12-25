@@ -112,7 +112,7 @@ python3 scripts/evaluate.py
 
 The script runs all 40 supplied intents end to end and reports task success, constraint violations, average tool calls, latency, and estimated token cost (zero for the deterministic local agent). Use `--limit 25` to run a subset.
 
-Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 27.9 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
+Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 28.2 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
 
 ## Feature status
 
