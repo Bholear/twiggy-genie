@@ -1,5 +1,30 @@
 # Architecture and safety notes
 
+## Component diagram
+
+```text
+                         HTTP / JSON-RPC + bearer token
+  Browser (Genie UI) ───────────────┐
+       │ SSE chat / order status    │
+       └────────────────────────────┤
+  MCP-capable assistant ────────────┤
+                                    ▼
+                        Python standard-library server
+                      ┌─────────────┼──────────────┐
+                      │ REST API    │ Genie parser │ MCP /mcp
+                      └─────────────┼──────────────┘
+                                    │ shared guarded commerce functions
+                                    ▼
+                                  SQLite
+                        users / tokens / carts / orders
+                        catalogue / confirmations / groups
+                                    ▲
+                                    │ seed on first startup
+                       Bundled restaurants + dishes JSON
+
+  Optional: suggestions → Open-Meteo (city-center coordinates only)
+```
+
 ## Runtime shape
 
 Twiggy Genie is one Python standard-library process. `app.py` serves the REST API, deterministic Genie chat, server-sent events, static web assets, and stateless Streamable HTTP MCP at `/mcp`. SQLite stores users, token hashes, catalogue data, carts, confirmations, groups, and orders. The checked-in JSON catalogue seeds the database on first startup.
@@ -7,6 +32,20 @@ Twiggy Genie is one Python standard-library process. `app.py` serves the REST AP
 The browser and MCP client both use the same commerce functions. The browser streams tool activity and replies over SSE; MCP requests call those same functions via JSON-RPC. MCP authentication is a bearer token on each HTTP request; there is no MCP session state. The bearer token is stored as a SHA-256 hash in SQLite and is resolved to one user before a request is handled.
 
 ## Data ownership and order safety
+
+### Main data model
+
+| Table | Purpose and ownership |
+|---|---|
+| `users` | Account profile, password hash, diet, allergens, city, budget, and optional delivery coordinates. |
+| `tokens` | SHA-256 token hashes associated with one user; raw bearer tokens are returned only at account/token creation. |
+| `restaurants`, `dishes` | Shared imported catalogue; dishes reference restaurants and contain price, diet, allergen, availability, prep-time, and spice metadata. |
+| `cart_items` | One user's active basket; composite key `(user_id, dish_id)`. |
+| `confirmations` | One-use preview record scoped to a user and cart hash, with expiry and total. |
+| `orders` | Immutable order snapshot and simulated lifecycle, owned by one user. |
+| `groups`, `group_members` | Group invite/owner record and user membership relation. |
+| `group_cart_items` | Shared basket with contributor attribution; each item is checked against all current members. |
+| `group_confirmations` | One-use group preview record scoped to a group and cart hash. |
 
 - `cart_items` and `orders` carry a user ID; reads and writes scope them to the authenticated user.
 - Passwords use PBKDF2-HMAC-SHA256 with a per-user salt; bearer tokens are generated from cryptographically secure randomness and stored only as hashes.
@@ -49,3 +88,11 @@ docker compose up --build -d
 The Compose service binds port 8000, runs as an unprivileged user, and keeps SQLite in the `twiggy-data` volume. The catalogue files stay in the image under `/app/data`; the database path is configured separately as `/var/lib/twiggy/twiggy.db`. Set the published port with `PORT`, for example `PORT=8080 docker compose up --build -d`.
 
 The built-in `ThreadingHTTPServer` is intended for this challenge/demo, not as a hardened public production edge. For a public deployment, terminate TLS at a trusted reverse proxy, keep bearer tokens private, restrict network exposure, persist and back up the SQLite volume, and run only one application instance against that SQLite database. Do not mount over `/app/data`, which contains the seeded catalogue.
+
+## Trade-offs
+
+- **SQLite and one process instead of managed Postgres:** zero-service local setup and reproducible evaluation keep the challenge easy to run. The trade-off is single-instance deployment, limited write concurrency, and operational responsibility for backups and persistent storage.
+- **Deterministic local Genie instead of a hosted LLM:** no API key, per-call model cost, or prompt-injection execution path; tests are repeatable. The trade-off is finite language coverage and less flexible dialogue than a tool-calling model.
+- **Shared commerce functions for REST, MCP, and Genie:** avoids divergent safety rules, but makes `app.py` a compact demo service rather than a layered production codebase.
+- **Elapsed-time order simulator and best-effort public weather API:** keeps lifecycle and contextual suggestions demonstrable without delivery integrations. Neither should be interpreted as a real fulfillment SLA or guaranteed live weather feed.
+- **Single-instance container recipe, not a hosted URL:** the repository includes a reproducible deployment image, but a real public URL requires a hosting account, persistent storage, TLS, and a deployment operation. No live deployment is currently configured.
