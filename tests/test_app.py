@@ -126,6 +126,28 @@ class CommerceTests(unittest.TestCase):
         self.assertLessEqual(result["cart"]["total"], 300)
         self.assertTrue(all("peanut" not in item["allergens"] for item in result["cart"]["items"]))
 
+    def test_chat_applies_allergen_avoidance_stated_in_request(self):
+        token, _ = app.create_user({
+            "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500,
+        })
+        user = app.authorize({"Authorization": f"Bearer {token}"})
+        with app.connect() as db:
+            db.execute(
+                """INSERT INTO dishes
+                (id,restaurant_id,name,description,price,diet,jain_friendly,spice_level,
+                 allergens,prep_time_min,is_available,rating)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("d-peanut-test", "r-green", "Peanut Special Bowl", "", 50, "veg", 0,
+                 1, json.dumps(["peanut"]), 10, 1, 4.5),
+            )
+            db.commit()
+        intent = app.parse_intent("vegetarian under 300, no peanuts", user)
+        self.assertEqual(intent["avoid_allergens"], ["peanut"])
+        result = app.genie_chat(user, "vegetarian under 300, no peanuts")
+        self.assertTrue(result["cart"]["items"])
+        self.assertNotIn("peanut", result["cart"]["items"][0]["allergens"])
+        self.assertNotEqual(result["cart"]["items"][0]["dish_id"], "d-peanut-test")
+
     def test_group_order_invite_shared_cart_and_all_member_safety(self):
         group = app.create_group(self.user, "Team lunch")
         member_token, _ = app.create_user({

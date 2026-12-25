@@ -1,0 +1,15 @@
+services:
+  twiggy:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8000
+      TWIGGY_DB: /var/lib/twiggy/twiggy.db
+    volumes:
+      - twiggy-data:/var/lib/twiggy
+
+volumes:
+  twiggy-data:

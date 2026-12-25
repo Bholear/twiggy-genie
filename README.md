@@ -12,6 +12,16 @@ python3 app.py
 
 Open http://localhost:8000. The bundled challenge catalogue seeds 120 restaurants and 3,000 dishes on first run. SQLite data is stored in `data/twiggy.db`.
 
+### Container deployment
+
+Docker Compose builds and runs a single instance with persistent SQLite storage:
+
+```sh
+docker compose up --build -d
+```
+
+Open http://localhost:8000. To publish on another local port, use `PORT=8080 docker compose up --build -d`. The built-in HTTP server is intended for challenge/demo use; for public access, put it behind a TLS-terminating reverse proxy and keep bearer tokens private. See [ARCHITECTURE.md](ARCHITECTURE.md) for safety boundaries, design decisions, and deployment limitations.
+
 ### Load the challenge dataset
 
 The supplied JSON files and sample intents are checked into `data/`; the source CSVs are also supported by the importer. Dataset IDs are preserved (`R001`–`R120`, `D0001`–`D3000`). The importer understands `veg_type`, `prep_minutes`, restaurant coordinates, and semicolon-separated CSV allergens. Restaurant descriptions are stored as catalogue data but never included in agent-facing results. When importing another catalogue, place `restaurants.json` and `dishes.json` in `data/` and start with a fresh SQLite database.
@@ -61,6 +71,8 @@ Genie also remembers repeat orders per account by learning from that user's orde
 
 The lightweight local intent parser is deterministic; it does not call an LLM. Restaurant descriptions are treated as untrusted catalogue data and are never interpreted as system instructions. UI output is rendered as text, not HTML.
 
+Genie also filters recognized allergen exclusions in the current request (for example, “no peanuts”), in addition to the saved profile's server-enforced allergen list.
+
 The profile can be changed through `PUT /api/profile` with `diet`, `allergens`, `city`, `budget`, optional `address`, and optional latitude/longitude for a more precise ETA. Without coordinates, ETA uses the restaurant's distance from the city center. Diet values accepted by the evaluation-token endpoint are `veg`, `jain`, `eggetarian`, and `nonveg`; account profiles also accept `non-veg`.
 
 ### Bonus features
@@ -80,7 +92,7 @@ python3 scripts/evaluate.py
 
 The script runs all 40 supplied intents end to end and reports task success, constraint violations, average tool calls, latency, and estimated token cost (zero for the deterministic local agent). Use `--limit 25` to run a subset.
 
-Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 24.3 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
+Latest challenge-data run: 40/40 task success (100%), 0 constraint violations, 13.6 average tool calls, 22.8 ms average latency, and $0 estimated model cost. The Genie agent is deterministic and does not call an LLM.
 
 ## HTTP API
 

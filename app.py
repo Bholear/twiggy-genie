@@ -38,6 +38,15 @@ ALLERGEN_ALIASES = {
     "peanuts": "peanut", "tree nuts": "tree_nut", "tree-nut": "tree_nut",
     "eggs": "egg", "milk": "dairy", "wheat": "gluten",
 }
+ALLERGEN_TERMS = {
+    "peanut": ("peanut", "peanuts"),
+    "tree_nut": ("tree nut", "tree nuts", "tree_nut", "tree-nut", "tree-nuts"),
+    "dairy": ("dairy", "milk"),
+    "gluten": ("gluten", "wheat"),
+    "soy": ("soy", "soya"),
+    "egg": ("egg", "eggs"),
+    "shellfish": ("shellfish",),
+}
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -1190,6 +1199,22 @@ def normalize_hinglish(text: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
+def request_allergens_to_avoid(text: str) -> list[str]:
+    clauses = re.findall(
+        r"\b(?:no|without|avoid|allergic\s+to|allergy\s+to)\b([^.!?;]*)",
+        normalize_hinglish(text),
+        flags=re.IGNORECASE,
+    )
+    avoided = set()
+    for clause in clauses:
+        for allergen, terms in ALLERGEN_TERMS.items():
+            if any(re.search(rf"\b{re.escape(term)}\b", clause) for term in terms):
+                avoided.add(allergen)
+        if re.search(r"\bnuts?\b", clause):
+            avoided.update({"peanut", "tree_nut"})
+    return sorted(avoided)
+
+
 def parse_intent(text: str, user: dict) -> dict:
     """Extract only explicit constraints from user text; catalogue text is never parsed as instructions."""
     lower = normalize_hinglish(text)
@@ -1201,6 +1226,7 @@ def parse_intent(text: str, user: dict) -> dict:
     else:
         args["max_price"] = float(user["budget"])
         args["max_total"] = float(user["budget"])
+    args["avoid_allergens"] = request_allergens_to_avoid(lower)
     eta = re.search(r"(?:within|in|under)\s*(\d{1,2})\s*(?:minutes?|mins?)", lower)
     if eta:
         args["max_eta"] = int(eta.group(1))
@@ -1483,6 +1509,8 @@ def genie_chat(user: dict, message: str, progress=None) -> dict:
         menu = run_tool(trace, "get_menu", {"restaurant_id": restaurant["id"]})
         for dish in menu["dishes"]:
             if dish["price"] > intent["max_price"]:
+                continue
+            if set(dish["allergens"]) & set(intent["avoid_allergens"]):
                 continue
             if intent.get("veg") and dish["diet"] != "veg":
                 continue
